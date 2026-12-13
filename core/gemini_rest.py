@@ -28,33 +28,69 @@ def _get_api_key():
     return _API_KEY
 
 
+def build_contents(message, history=None):
+    """Gemini's "contents": the earlier conversation, then this message.
+
+    history is the bot's own format: [{"role": "user"|"assistant", "content": ...}].
+    Gemini calls the bot's side "model", wants turns to alternate user/model
+    and to start with the user, so back-to-back turns from the same side are
+    joined and a leading bot turn is dropped.
+    """
+    turns = []
+    for m in history or []:
+        if not isinstance(m, dict):
+            continue
+        role = {"user": "user", "assistant": "model", "model": "model"}.get(m.get("role"))
+        text = str(m.get("content") or "").strip()
+        if not role or not text:
+            continue
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["parts"][0]["text"] += "\n\n" + text
+        else:
+            turns.append({"role": role, "parts": [{"text": text}]})
+    while turns and turns[0]["role"] == "model":
+        turns.pop(0)
+    if turns and turns[-1]["role"] == "user":
+        turns[-1]["parts"][0]["text"] += "\n\n" + message
+    else:
+        turns.append({"role": "user", "parts": [{"text": message}]})
+    return turns
+
+
 def generate_text(
     model,
     contents,
     system_prompt=None,
     timeout=None,
+    history=None,
 ):
     """POST a generateContent call over httpx and return the response text.
 
     Keyword args mirror the google-genai semantics used by the bot:
       - system_prompt -> systemInstruction
+      - history -> earlier turns, sent before `contents` so Gemini can follow
+        the conversation (without it every message looked like the first)
     API/transport errors are raised; the caller's classify/rotate logic (which
     catches google.genai.errors.APIError AND httpx transport errors) handles
     retries and channel rotation.
     """
     key = _get_api_key()
     url = f"{_BASE}/models/{model}:generateContent"
-    body = {"contents": [{"parts": [{"text": contents}]}]}
+    body = {"contents": build_contents(contents, history)}
     if system_prompt:
         body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
     deadline = timeout or config.GEMINI_REQUEST_TIMEOUT_S or 45
+    # The key goes in a header (Google's documented x-goog-api-key), not in
+    # the URL: URLs end up in logs, proxy records and error messages.
+    headers = {"x-goog-api-client": "ai-cohost"}
+    if key:
+        headers["x-goog-api-key"] = key
     resp = httpx.post(
         url,
-        params={"key": key} if key else None,
         json=body,
         timeout=deadline,
-        headers={"x-goog-api-client": "ai-cohost"},
+        headers=headers,
     )
 
     if resp.status_code >= 400:

@@ -128,11 +128,17 @@ class MicInput:
         conv_state = None
         all_results = []
 
+        def stop_pressed():
+            try:
+                return keyboard.is_pressed(stop_key)
+            except (ValueError, KeyError):
+                return keyboard.is_pressed("p")     # unknown key name: fall back to P
+
         with stream:
-            print("[green]Listening... press P to stop")
+            print(f"[green]Listening... press {str(stop_key).upper()} to stop")
             while True:
-                if keyboard.is_pressed(stop_key):
-                    while keyboard.is_pressed(stop_key):
+                if stop_pressed():
+                    while stop_pressed():
                         time.sleep(0.05)
                     print("\n[yellow]Stopped listening.")
                     break
@@ -151,7 +157,13 @@ class MicInput:
                         all_results.append(text)
                         print(f"[cyan]  >> {text}")
 
-        final = recognizer.FinalResult()
+        # FinalResult() returns a JSON *string* (like Result()), so it has to be
+        # parsed. It used to be checked with isinstance(final, dict), which is
+        # never true - so the last thing said before stopping was dropped.
+        try:
+            final = json.loads(recognizer.FinalResult() or "{}")
+        except (TypeError, ValueError):
+            final = {}
         final_text = final.get("text", "").strip() if isinstance(final, dict) else ""
         if final_text:
             all_results.append(final_text)

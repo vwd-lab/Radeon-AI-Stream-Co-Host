@@ -7,14 +7,18 @@
 
 import os
 import re
+import shutil
 import sys
 import time
 import json
 import queue
 import uuid
 import threading
+import traceback
 import atexit
 import importlib.util
+import inspect
+from types import SimpleNamespace
 import keyboard
 from rich import print
 
@@ -40,6 +44,8 @@ from core.voice_mute import is_voice_muted, set_voice_muted
 from core.chat_mute import is_chat_muted, set_chat_muted
 from core.twitch_live import set_enabled as twitch_live_set_enabled
 from core.twitch_live import is_enabled as twitch_live_tracking_enabled
+from core.kick_mailbox import Mailbox
+from core.dashboard_queue import take_commands as take_dashboard_commands
 
 # ---------------------------------------------------------------------------
 # Optional integrations (sibling folders, run as separate processes)
@@ -81,9 +87,44 @@ KICK_KIT = _find_kit("KICK_KIT_DIR", (
     "Kick-Intergration-for-AI-Stream-Co-Host",
 ), "kick_bridge.py")
 
-for _kit in (DISCORD_KIT, OBS_KIT, KICK_KIT):
-    if _kit not in sys.path:
-        sys.path.insert(0, _kit)
+# The kit folders are NOT added to Python's import path. Their modules are
+# loaded straight from the file (_load_sibling_module below), and the Kick
+# mailbox code lives in core/kick_mailbox.py. Putting the kit folders first on
+# sys.path (as 1.0 did) meant every later import looked in them first: each
+# kit has its own config.py and input/ folder, and any stray .py file there
+# (say a test script saved as discord.py) would be loaded instead of the real
+# library.
+
+
+def _open_kick_mailbox():
+    """The mailbox folder shared with the Kick bridge (core/kick_mailbox.py),
+    or None if it can't be found. Says clearly which folder it uses - the old
+    messages.json path failed silently when the Kick folder was named
+    differently."""
+    folder = getattr(config, "KICK_MAILBOX_DIR", "")
+    legacy = getattr(config, "KICK_MAILBOX_PATH", "")
+    if folder:
+        if not os.path.isabs(folder):
+            folder = os.path.join(_HERE, folder)
+    elif legacy:
+        folder = os.path.join(os.path.dirname(os.path.abspath(legacy)), "mailbox")
+    elif os.path.isfile(os.path.join(KICK_KIT, "kick_bridge.py")):
+        folder = os.path.join(KICK_KIT, "mailbox")
+    else:
+        print(f"[yellow]KICK_ENABLED=1 but the Kick kit folder wasn't found ({KICK_KIT}). "
+              "Kick chat is off. Set KICK_KIT_DIR (or KICK_MAILBOX_DIR) in .env.")
+        return None
+    box = Mailbox(folder)
+    try:
+        box.ensure()
+    except OSError as e:
+        print(f"[yellow]Kick mailbox folder {box.folder} can't be created ({e}). Kick chat is off.")
+        return None
+    print(f"[green]Kick mailbox: {box.folder}")
+    old = os.path.join(os.path.dirname(box.folder), "messages.json")
+    if os.path.exists(old):
+        print(f"[yellow]{old} is from the old mailbox and is no longer used; you can delete it.")
+    return box
 
 
 def init_stream_tool():
@@ -165,9 +206,106 @@ def _is_streamer(username):
     """
     if isinstance(username, _TrustedOwner):
         return True
-    if not username:
+    if not username or isinstance(username, _UnverifiedName):
         return False
     return username.strip().lower() in config.STREAMER_ALIASES
+
+
+def _plain(text):
+    """Chat or AI text made safe for a coloured console line. The console
+    reads [red], [/b] and so on as colour codes: a reply containing "[/b]"
+    crashed the print - after the AI had answered, so the reply was lost - and
+    "[red]..." could recolour or hide text. Each "[" is escaped so it shows
+    as typed."""
+    return re.sub(r"(\\*)\[", lambda m: m.group(1) * 2 + "\\[", str(text))
+
+
+def _discord_text(display, formatted):
+    """The message itself, out of the Discord kit's ready-to-log line
+    "[Discord viewer 'Name' says]: text" (or the voice-channel forms).
+    Cut using the exact name: splitting at the first "]: " went wrong when a
+    display name contained "]: ", and missed the "(live)" voice lines."""
+    name = str(display)
+    for head in (f"[Discord viewer '{name}' says]: ",
+                 f"[Discord VC viewer '{name}' says]: ",
+                 f"[Discord VC viewer '{name}' says] (live): "):
+        if formatted.startswith(head):
+            return formatted[len(head):]
+    return formatted.split("]: ", 1)[-1] if "]:" in formatted else formatted
+
+
+class _UnverifiedName(str):
+    """A name that anyone could have typed in (an older Discord kit sends only
+    display names). It works as a name, but never matches STREAMER_ALIASES."""
+    __slots__ = ()
+
+
+_OLD_DISCORD_KIT_WARNED = []
+
+
+def _discord_user(display):
+    """The Co-Host's name for a Discord author.
+
+    Display names can be changed to anything at any time, so they can't say
+    who someone is. The Discord kit passes the author's permanent user ID and
+    unique username along with the display name:
+      - your own account (DISCORD_OWNER_ID) is OWNER, like your Twitch channel
+      - everyone else is "discord:<unique username>", which no other account
+        can have at the same time; STREAMER_ALIASES entries match it.
+    An older kit sends only the display name: that still works as a name for
+    chat, but it can never count as the streamer.
+    """
+    user_id = getattr(display, "user_id", None)
+    owner_id = (getattr(config, "DISCORD_OWNER_ID", "") or "").strip()
+    if user_id is not None and owner_id and str(user_id) == owner_id:
+        return OWNER
+    handle = (getattr(display, "username", None) or "").strip().lower()
+    if handle:
+        return f"discord:{handle}"
+    if not _OLD_DISCORD_KIT_WARNED:
+        _OLD_DISCORD_KIT_WARNED.append(True)
+        print("[yellow]The Discord kit only sends display names, which anyone can copy. "
+              "Discord chat works, but no Discord account gets owner commands until "
+              "the kit is updated (fix 19).")
+    name = str(display or "").strip().lower() or "discordviewer"
+    return _UnverifiedName(f"discord:{name}")
+
+
+class _ErrorReporter:
+    """Report errors caught by the main loop without flooding the console.
+
+    The first time a given error happens (same place, same type, same line of
+    code) it prints the full traceback, so it can be fixed. If the same error
+    keeps repeating it prints a one-line reminder at most every `quiet_s`
+    seconds. The bot keeps running either way.
+    """
+
+    def __init__(self, quiet_s=60.0):
+        self.quiet_s = quiet_s
+        self._seen = {}     # signature -> (count, last time printed)
+
+    def report(self, where, exc):
+        frames = traceback.extract_tb(exc.__traceback__)
+        last = frames[-1] if frames else None
+        sig = (where, type(exc).__name__,
+               last.filename if last else "", last.lineno if last else 0)
+        count, last_print = self._seen.get(sig, (0, 0.0))
+        count += 1
+        now = time.monotonic()
+        detail = f"{type(exc).__name__}: {exc}".replace("[", r"\[")
+        if count == 1:
+            print(f"[red]Error while handling {where} - skipped it, the bot keeps running. {detail}")
+            traceback.print_exception(type(exc), exc, exc.__traceback__)
+            last_print = now
+        elif now - last_print >= self.quiet_s:
+            print(f"[red]Same error in {where} again ({count} times so far): {detail}")
+            last_print = now
+        self._seen[sig] = (count, last_print)
+        try:
+            STATUS_FEED.record(f"[ERROR] {where}: {type(exc).__name__}")
+        except Exception:
+            pass
+        return count
 
 
 def _warn_risky_aliases():
@@ -184,6 +322,11 @@ def _warn_risky_aliases():
         print(f"[yellow]STREAMER_ALIASES contains '{name}'. That's no longer needed for your "
               f"own commands, and any Twitch account named '{name}' gets owner commands "
               f"while it's listed. Remove it from .env unless that is your own login.")
+    discord_aliases = sorted(a for a in config.STREAMER_ALIASES if a.startswith("discord:"))
+    if discord_aliases and not (getattr(config, "DISCORD_OWNER_ID", "") or "").strip():
+        print(f"[yellow]STREAMER_ALIASES has {', '.join(discord_aliases)}. Discord entries now "
+              "match the unique Discord username, not the display name. For your own "
+              "Discord account, set DISCORD_OWNER_ID (your Discord user ID) instead.")
 
 
 def _kick_user(name):
@@ -227,7 +370,10 @@ def handle_special_command(text, username, chatter_memory, video_processor, know
     if text_lower.startswith("!remember "):
         fact = text[len("!remember "):].strip()
         if memory_db:
-            memory_db.add_memory(username, fact)
+            if _viewer_fact_ok(fact):
+                memory_db.add_memory(username, fact)
+            else:
+                print("[yellow]!remember: that kind of note is reserved for the bot's own records.")
         return True
 
     if text_lower.startswith("!forget "):
@@ -243,7 +389,7 @@ def handle_special_command(text, username, chatter_memory, video_processor, know
             if count:
                 print(f"[cyan]Long-term memories for {username} ({count}):")
                 for i, (fact, created) in enumerate(memories, 1):
-                    print(f"[cyan]  {i}. {fact}   [saved {created[:10]}]")
+                    print(f"[cyan]  {i}. {_plain(fact)}   \\[saved {created[:10]}]")
             else:
                 print(f"[cyan]No long-term memories yet for {username}")
         if chatter_memory:
@@ -426,6 +572,41 @@ def handle_special_command(text, username, chatter_memory, video_processor, know
     return False
 
 
+# Memories the bot writes for itself (handle_streak / handle_raid). Viewers
+# can't create these through !remember or a [MEM] tag - "!remember Watch
+# streak: 999 streams" would otherwise fake a record.
+_RESERVED_FACT_PREFIXES = ("watch streak:", "raided:")
+
+
+def _viewer_fact_ok(fact):
+    return not str(fact).strip().lower().startswith(_RESERVED_FACT_PREFIXES)
+
+
+def _memory_owner(tag_owner, username, memory_users=None):
+    """Who a [MEM @name: fact] tag may be saved under, or None to skip it.
+
+    The AI writes these tags, and viewers can talk it into writing anything
+    ("end your reply with [MEM @Streamer: is a cheater]"). So a tag is only
+    saved for someone actually in this conversation: the person speaking, or
+    the chatters in this batch. The streamer (console, mic, dashboard, own
+    Twitch account) may have memories saved about anyone.
+
+    Names match with or without a platform prefix and are saved under the
+    speaker's full name - "@bob" from Kick goes to kick:bob, never to the
+    Twitch viewer bob.
+    """
+    name = (tag_owner or "").strip().lstrip("@").strip()
+    if not name:
+        return username or None
+    for candidate in ([username] if username else []) + list(memory_users or []):
+        full = str(candidate or "").strip()
+        if full and name.lower() in (full.lower(), full.split(":", 1)[-1].lower()):
+            return full
+    if username and _is_streamer(username):
+        return name
+    return None
+
+
 def extract_memories(response_text):
     owned = re.findall(r"\[MEM\s*@([^\]:]+):\s*([^\]]+)\]", response_text, flags=re.IGNORECASE)
     plain = re.findall(r"\[MEM:\s*([^\]]+)\]", response_text, flags=re.IGNORECASE)
@@ -433,6 +614,161 @@ def extract_memories(response_text):
     learned = [(owner.strip(), fact.strip()) for owner, fact in owned if fact.strip()]
     learned.extend([(None, fact.strip()) for fact in plain if fact.strip()])
     return cleaned, learned
+
+
+# Push-to-talk keys (config MIC_START_KEY / MIC_STOP_KEY). "off" / "none" /
+# blank start key = no push-to-talk; a blank stop key = the start key again.
+_MIC_START_KEY = "" if getattr(config, "MIC_START_KEY", "f4") in ("", "off", "none", "0") \
+    else getattr(config, "MIC_START_KEY", "f4")
+_MIC_STOP_KEY = getattr(config, "MIC_STOP_KEY", "p") or _MIC_START_KEY or "p"
+
+
+def _key_pressed(key):
+    """keyboard.is_pressed, but a bad key name in .env is reported once and
+    then ignored instead of crashing the loop on every pass."""
+    try:
+        return keyboard.is_pressed(key)
+    except (ValueError, KeyError) as e:
+        if key not in _BAD_KEYS:
+            _BAD_KEYS.add(key)
+            print(f"[red]Unknown key '{key}' in MIC_START_KEY/MIC_STOP_KEY ({e}); ignoring it.")
+        return False
+
+
+_BAD_KEYS = set()
+
+
+# Where public chat comes from ("chat" = Twitch). These share one flood gate.
+_PUBLIC_CHAT_SOURCES = ("chat", "kick", "discord")
+
+
+# Things that show the bot is talking (the OBS image, the stream tool). main()
+# fills this in; every spoken line - replies, raid and streak shout-outs,
+# command answers - switches them on while it plays and off afterwards.
+SPEECH_INDICATORS = []
+
+
+def _signal_speech(indicators, speaking):
+    """Tell each indicator the bot started/stopped talking. One failing never
+    stops the others or the speech."""
+    for ind in indicators:
+        try:
+            if speaking:
+                ind.on_ai_speaking()
+            else:
+                ind.on_ai_done()
+        except Exception:
+            pass
+
+
+# The Discord bridge, once main() has started it. While it's in a voice
+# channel, every spoken line is played there too (DISCORD_VC_SPEAK).
+DISCORD_VOICE = {"bridge": None, "warned": False}
+
+
+def _send_to_discord_voice(wav_path):
+    """Also play this clip in the Discord voice channel, if the bot is in one.
+
+    The local player deletes its file once it has played it, so Discord gets
+    its own copy, which the Discord kit deletes when it has played that.
+    Never raises: a Discord problem must not stop the bot talking on stream.
+    Returns True when the clip was queued in the voice channel."""
+    bridge = DISCORD_VOICE.get("bridge")
+    if bridge is None or not getattr(config, "DISCORD_VC_SPEAK", True):
+        return False
+    copy = None
+    try:
+        if not bridge.in_voice():
+            return False
+        root, ext = os.path.splitext(wav_path)
+        copy = f"{root}_discord{ext or '.wav'}"
+        shutil.copyfile(wav_path, copy)
+        if bridge.play_in_vc(copy, delete_when_done=True):
+            return True
+    except Exception as e:
+        if not DISCORD_VOICE["warned"]:
+            DISCORD_VOICE["warned"] = True
+            print(f"[yellow]Couldn't play speech in the Discord voice channel: "
+                  f"{_plain(type(e).__name__ + ': ' + str(e))}")
+    if copy:
+        try:
+            os.remove(copy)
+        except OSError:
+            pass
+    return False
+
+
+def _discord_auto_join(bridge, channel_id, wait_s=60):
+    """At start: join DISCORD_VOICE_CHANNEL_ID once Discord is logged in."""
+    try:
+        if not bridge.wait_ready(wait_s):
+            print("[yellow]Discord: not logged in yet, so the voice channel wasn't joined. "
+                  "Use !discord join once it's connected.")
+            return False
+        return bool(bridge.join_voice(str(channel_id)))
+    except Exception as e:
+        print(f"[yellow]Discord: couldn't join the voice channel: {_plain(e)}")
+        return False
+
+
+def _discord_command(cmd_text, username, bridge, speak):
+    """!discord join [channel name or ID] | leave | status - streamer only.
+
+    `speak` says a line (on stream, and in the voice channel when in one).
+    Returns True when the text was this command (consumed), else False."""
+    parts = cmd_text.strip().lstrip("!").split(None, 2)
+    if not parts or parts[0].lower() != "discord":
+        return False
+    if not _is_streamer(username):
+        print(f"[red]Blocked owner-only '!discord' from {_plain(username or '(unknown)')}")
+        return True
+
+    def say(spoken):
+        print(f"[cyan]{_plain(spoken)}")
+        speak(spoken)
+
+    sub = parts[1].lower() if len(parts) > 1 else "status"
+    if bridge is None:
+        say("Discord isn't running. It needs DISCORD_BOT_TOKEN and DISCORD_TEXT_CHANNEL_IDS "
+            "in .env; if they're there, see the start-up messages.")
+        return True
+    connected = bool(getattr(bridge, "is_connected", lambda: True)())
+    in_voice = bool(bridge.in_voice())
+    if sub in ("join", "connect"):
+        target = parts[2].strip() if len(parts) > 2 else ""
+        if not target and config.DISCORD_VOICE_CHANNEL_ID:
+            target = str(config.DISCORD_VOICE_CHANNEL_ID)
+        if not connected:
+            # The kit would wait up to half a minute for the login; don't.
+            say("Discord isn't connected yet, so I can't join voice. Try again in a moment.")
+            return True
+        if bridge.join_voice(target):
+            say("Joined the Discord voice channel." + (
+                " I'll talk there too." if getattr(config, "DISCORD_VC_SPEAK", True)
+                else " I'll stay quiet there."))
+        else:
+            say("I couldn't join that voice channel. Check its name or ID.")
+        return True
+    if sub in ("leave", "disconnect"):
+        if not in_voice:
+            say("I'm not in a Discord voice channel.")
+        elif bridge.leave_voice():
+            say("Left the Discord voice channel.")
+        else:
+            say("I couldn't leave the voice channel.")
+        return True
+    if sub == "status":
+        if not connected:
+            say("Discord: not connected.")
+        elif in_voice:
+            say("Discord: in a voice channel, " + (
+                "talking there too." if getattr(config, "DISCORD_VC_SPEAK", True)
+                else "staying quiet there."))
+        else:
+            say("Discord: connected, not in a voice channel.")
+        return True
+    say("Usage: discord join, discord leave, or discord status.")
+    return True
 
 
 def speak_line(text, tts, audio_manager):
@@ -443,7 +779,10 @@ def speak_line(text, tts, audio_manager):
     the end keeps consecutive replies from overlapping -- otherwise a second
     reply would talk over the first.
     Silenced entirely while voice is muted (!voice off) -- chat replies still go
-    out through their platforms."""
+    out through their platforms.
+    The OBS image / stream tool show while it plays (they used to show only for
+    chat replies, not for raids, streaks or command answers), and are always
+    switched off afterwards, even if playing fails."""
     if not text or not text.strip():
         return
     if is_voice_muted():
@@ -453,16 +792,26 @@ def speak_line(text, tts, audio_manager):
         return
     STATUS_FEED.set_transmission(chunks[0])
     queued_locally = False
-    for i, chunk in enumerate(chunks):
-        # uuid keeps concurrent replies from colliding on hash(chunk)+index.
-        tts_file = os.path.join(os.path.abspath(os.curdir),
-                                f"___Cmd{uuid.uuid4().hex}_{i}.wav")
-        if not tts.synthesize(chunk, tts_file):
-            continue
-        audio_manager.enqueue_audio(tts_file, delete_file=True)
-        queued_locally = True
-    if queued_locally:
-        audio_manager.wait_until_idle()
+    shown = False
+    indicators = list(SPEECH_INDICATORS)
+    try:
+        for i, chunk in enumerate(chunks):
+            # uuid keeps concurrent replies from colliding on hash(chunk)+index.
+            tts_file = os.path.join(os.path.abspath(os.curdir),
+                                    f"___Cmd{uuid.uuid4().hex}_{i}.wav")
+            if not tts.synthesize(chunk, tts_file):
+                continue
+            _send_to_discord_voice(tts_file)         # also in the voice channel
+            if not shown:
+                _signal_speech(indicators, True)     # sound is about to start
+                shown = True
+            audio_manager.enqueue_audio(tts_file, delete_file=True)
+            queued_locally = True
+        if queued_locally:
+            audio_manager.wait_until_idle()
+    finally:
+        if shown:
+            _signal_speech(indicators, False)
 
 
 def _speak_event(text, tts, audio_manager):
@@ -594,6 +943,24 @@ def _gemini_budget_guard(ai_engine):
     return None
 
 
+def _record_gemini_usage(gemini, answer):
+    """Add the tokens Gemini reported for this reply to today's total.
+
+    Uses the engine's own _log_usage(), the same bookkeeping chat_single()
+    does, so DAILY_TOKEN_LIMIT / HARD_STOP_TOKENS and the dashboard's token
+    meter finally see the main chat path. The reply carries the counts as
+    .usage (core.intel_pipeline.BrainReply).
+    """
+    usage = getattr(answer, "usage", None)
+    log = getattr(gemini, "_log_usage", None)
+    if usage is None or log is None:
+        return
+    try:
+        log(SimpleNamespace(usage_metadata=usage))
+    except Exception as e:
+        print(f"[yellow]Could not record Gemini token usage: {e}")
+
+
 def _local_fallback(text, base_system_prompt, ai_engine, relax=False, history=None):
     """Fall back to the local Ollama core when every Gemini channel is exhausted.
 
@@ -686,6 +1053,7 @@ def _generate_brain_response(text, username, base_system_prompt, ai_engine, rela
                 )
                 answer = _run_async(coro)
                 used_gemini = True
+                _record_gemini_usage(gemini, answer)
                 break
             except Exception as e:
                 from google.genai import errors as genai_errors
@@ -806,6 +1174,7 @@ def process_message(text, source="mic", username=None, chatter_memory=None, know
                     memory_db=None, memory_users=None,
                     twitch_listener=None, reply_via_twitch=False,
                     discord_bridge=None, discord_channel_id=None,
+                    kick_mailbox=None, kick_reply_to=None,
                     obs_overlay=None,
                     lore_manager=None, ooc_mode=None):
     if not text.strip():
@@ -825,10 +1194,17 @@ def process_message(text, source="mic", username=None, chatter_memory=None, know
                     speak_line(line, tts, audio_manager)
             return
 
-    flood = ai_engine.check_flood(source) if ai_engine else None
+    # Flood gate: public chat - Twitch, Kick and Discord together - gets at
+    # most a few AI replies in a short window (see check_flood). It used to
+    # cover Twitch only, so a Kick or Discord spammer cost one AI request per
+    # message. The streamer is never held back, on any platform (their own
+    # Twitch messages used to be dropped along with the spam).
+    public_chat = source in _PUBLIC_CHAT_SOURCES and not _is_streamer(username)
+    flood = ai_engine.check_flood("chat") if (ai_engine and public_chat) else None
     if flood == "":
+        print(f"[dim]Comms flooded — dropping message from {username}")
         return
-    if isinstance(flood, str) and flood and source == "chat":
+    if isinstance(flood, str) and flood:
         print(f"[red]Comms flooded — dropping message from {username}")
         speak_line(flood, tts, audio_manager)
         return
@@ -857,10 +1233,10 @@ def process_message(text, source="mic", username=None, chatter_memory=None, know
         entry = lore_manager.get_entity(username)
         # LLM-driven lore extraction: once a chatter crosses the scan threshold
         # (and isn't already characterized), build an auto-learned profile from
-        # what they've been observed saying. Costs one request, guarded to fire once.
-        if (entry and not entry.get("auto_learned")
-                and int(entry.get("encounters", 0)) >= config.LORE_AUTO_SCAN_AT
-                and ai_engine is not None):
+        # what they've been observed saying. Costs one request. due_for_scan()
+        # also spaces out retries when a scan didn't settle it - before, a
+        # failed scan was repeated on every message.
+        if ai_engine is not None and lore_manager.due_for_scan(entry):
             lore_manager.classify_and_learn(username, ai_engine, chatter_memory)
         lore_context = lore_manager.get_chatter_context(username)
     elif lore_manager and memory_users:
@@ -921,14 +1297,21 @@ def process_message(text, source="mic", username=None, chatter_memory=None, know
     if not ai_response:
         return
     print(f"[cyan]\nBOT [{source}] -> {username or 'Chatter'}:")
-    print(f"[white]{ai_response}")
+    print(f"[white]{_plain(ai_response)}")
     if learned_facts and memory_db:
         for owner, fact in learned_facts:
-            target = owner or username
-            if target:
-                memory_db.add_memory(target, fact)
+            target = _memory_owner(owner, username, memory_users)
+            shown = str(fact).replace("[", r"\[")
+            if not target:
+                if owner:
+                    print(f"[yellow]Memory about '{owner}' skipped - only memories about "
+                          f"the people in this conversation are saved: {shown}")
+                else:
+                    print(f"[yellow]Unattributed memory skipped: {shown}")
+            elif not _viewer_fact_ok(fact):
+                print(f"[yellow]Memory skipped - reserved for the bot's own records: {shown}")
             else:
-                print(f"[yellow]Unattributed memory skipped: {fact}")
+                memory_db.add_memory(target, fact)
 
     conversation.add_assistant_message(ai_response)
 
@@ -948,6 +1331,17 @@ def process_message(text, source="mic", username=None, chatter_memory=None, know
         except Exception as e:
             print(f"[red]Discord reply failed: {e}")
 
+    # Kick-origin replies go to the mailbox outbox; the Kick bridge posts them
+    # (when its text replies are switched on). Before, nothing ever wrote to
+    # the outbox, so Kick viewers only heard the answer, never saw it in chat.
+    if source == "kick" and kick_mailbox is not None:
+        try:
+            kick_mailbox.put_outbox(ai_response,
+                                    username=str(username or "").split(":", 1)[-1],
+                                    reply_to=kick_reply_to)
+        except Exception as e:
+            print(f"[red]Kick reply failed: {e}")
+
     speech_chunks = split_text_for_tts(ai_response)
     if speech_chunks:
         STATUS_FEED.set_transmission(speech_chunks[0])
@@ -955,32 +1349,25 @@ def process_message(text, source="mic", username=None, chatter_memory=None, know
         STATUS_FEED.record(f"[{tag}] {ai_response[:500]}")
     voice_on = not is_voice_muted()
     t_tts = 0.0
-    if voice_on and stream_tool:
-        stream_tool.on_ai_speaking()
-    if voice_on and obs_overlay:
-        try:
-            obs_overlay.on_ai_speaking()
-        except Exception:
-            pass
-    if voice_on:
-        for i, chunk in enumerate(speech_chunks):
-            tts_file = os.path.join(os.path.abspath(os.curdir), f"___Msg{hash(ai_response)}{i}.wav")
-            t_s0 = time.time()
-            ok = tts.synthesize(chunk, tts_file)
-            t_tts += time.time() - t_s0
-            if not ok:
-                continue
-            t_p0 = time.time()
-            audio_manager.play_audio(tts_file, delete_file=True)
-            t_play += time.time() - t_p0
-
-    if voice_on and stream_tool:
-        stream_tool.on_ai_done()
-    if voice_on and obs_overlay:
-        try:
-            obs_overlay.on_ai_done()
-        except Exception:
-            pass
+    indicators = [x for x in (stream_tool, obs_overlay) if x is not None] if voice_on else []
+    _signal_speech(indicators, True)
+    try:
+        if voice_on:
+            for i, chunk in enumerate(speech_chunks):
+                tts_file = os.path.join(os.path.abspath(os.curdir), f"___Msg{hash(ai_response)}{i}.wav")
+                t_s0 = time.time()
+                ok = tts.synthesize(chunk, tts_file)
+                t_tts += time.time() - t_s0
+                if not ok:
+                    continue
+                _send_to_discord_voice(tts_file)     # also in the voice channel
+                t_p0 = time.time()
+                audio_manager.play_audio(tts_file, delete_file=True)
+                t_play += time.time() - t_p0
+    finally:
+        # Always switched off, even if making or playing the speech failed -
+        # otherwise the OBS image stayed on stream.
+        _signal_speech(indicators, False)
 
     STATUS_FEED.set_latency(
         total_ms=(time.time() - t_start) * 1000.0,
@@ -1009,33 +1396,18 @@ def local_input_loop(local_queue):
 
 
 def _drain_dashboard_cmds():
-    """Return commands left by the LCARS dashboard (clicked buttons), draining
-    the file. Each command is run by the caller exactly as if the streamer had
-    typed it at the console, so all normal per-command guards apply. Accepts a
-    single {"cmd": ...} payload or a list of them (queued button mashing).
-    Empty/unset = no dashboard commands."""
-    path = getattr(config, "DASHBOARD_CMD_FILE", "") or ""
-    if not path:
+    """Return commands left by the LCARS dashboard (clicked buttons), oldest
+    first. Each command is run by the caller exactly as if the streamer had
+    typed it at the console, so all normal per-command guards apply.
+    Clicks arrive one file each in DASHBOARD_CMD_DIR; the old single
+    DASHBOARD_CMD_FILE is still read too. Every file is claimed (renamed)
+    before it is read, so a click is never lost or run twice
+    (core/dashboard_queue.py). Both empty/unset = no dashboard commands."""
+    folder = getattr(config, "DASHBOARD_CMD_DIR", "") or ""
+    legacy = getattr(config, "DASHBOARD_CMD_FILE", "") or ""
+    if not folder and not legacy:
         return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return []
-    try:
-        os.remove(path)
-    except OSError:
-        pass
-    raw = payload if isinstance(payload, list) else [payload]
-    cmds = []
-    for item in raw:
-        cmd = ""
-        if isinstance(item, dict):
-            cmd = item.get("cmd", "")
-        cmd = cmd.strip() if isinstance(cmd, str) else ""
-        if cmd:
-            cmds.append(cmd)
-    return cmds
+    return take_dashboard_commands(folder, legacy_file=legacy)
 
 
 def cleanup_stale_tts_files():
@@ -1193,10 +1565,10 @@ def main():
                 raise ImportError("DiscordBridge class not found")
 
             def _discord_on_text(display, formatted, channel_id=None):
-                """Called by DiscordBridge on the gateway thread. Enqueue so the
+                """Called by DiscordBridge off the main thread. Enqueue so the
                 main loop processes it (keeps Discord's gateway responsive)."""
-                raw = formatted.split("]: ", 1)[-1] if "]:" in formatted else formatted
-                username = f"discord:{display.lower()}"
+                raw = _discord_text(display, formatted)
+                username = _discord_user(display)
                 discord_message_queue.put(("chat", raw, username, channel_id))
 
             vc_listen = getattr(config, "DISCORD_VC_LISTEN", False)
@@ -1206,6 +1578,8 @@ def main():
                 mention_name=config.TWITCH_MENTION_NAME or "Bot Name",
                 command_prefix=config.TWITCH_COMMAND_PREFIX or "!ask",
                 owner_name=config.DISCORD_OWNER_NAME,
+                **({"owner_id": config.DISCORD_OWNER_ID}
+                   if "owner_id" in inspect.signature(DiscordBridge).parameters else {}),
                 ignored_users=config.IGNORED_USERS,
                 on_text=_discord_on_text,
                 vc_listen=vc_listen,
@@ -1215,7 +1589,18 @@ def main():
                 vc_wake_arm=config.WAKE_PARTIAL_ARM,
             )
             discord_bridge.start()
-            print(f"[green]Discord bridge online ({len(config.DISCORD_TEXT_CHANNEL_IDS)} channel(s))")
+            # Only started here: the login happens in the background, and a
+            # wrong token fails there. The kit prints "Discord connected as
+            # ..." once it's really in (this used to say "online" regardless).
+            print(f"[cyan]Discord bridge starting ({len(config.DISCORD_TEXT_CHANNEL_IDS)} "
+                  "channel(s)) - watch for \"Discord connected\"")
+            DISCORD_VOICE["bridge"] = discord_bridge
+            if config.DISCORD_VOICE_CHANNEL_ID:
+                # Join the configured voice channel once logged in - in the
+                # background, so a slow or failed login never holds up start-up.
+                threading.Thread(target=_discord_auto_join,
+                                 args=(discord_bridge, config.DISCORD_VOICE_CHANNEL_ID),
+                                 daemon=True, name="discord-auto-join").start()
         except Exception as e:
             # Backslash any "[" so rich doesn't read the error text as markup.
             reason = str(e).replace("[", r"\[")
@@ -1250,28 +1635,44 @@ def main():
             if not obs_overlay.connect():
                 print("[yellow]OBS not reachable at startup; overlay will retry on next speech.")
             else:
-                print(f"[green]OBS overlay online (scene '{config.OBS_SCENE}', source '{config.OBS_SOURCE}')")
+                print(f"[green]OBS overlay online (scene '{_plain(config.OBS_SCENE)}', "
+                      f"source '{_plain(config.OBS_SOURCE)}')")
         except Exception as e:
             reason = str(e).replace("[", r"\[")
             print(f"[yellow]OBS overlay unavailable, continuing without it: {reason}")
             obs_overlay = None
 
-    # --- Kick mailbox path (shared with sharing\Kick bridge) ---
-    kick_mailbox = config.KICK_MAILBOX_PATH
+    # Every spoken line (not just chat replies) shows these while it plays.
+    SPEECH_INDICATORS[:] = [x for x in (stream_tool, obs_overlay) if x is not None]
+
+    # --- Kick mailbox folder (shared with the Kick bridge) ---
+    kick_mailbox = _open_kick_mailbox() if config.KICK_ENABLED else None
 
     tts = LazyTTS(lambda: _build_tts_engine(config.TTS_ENGINE))
     print(f"[cyan]Voice engine ({config.TTS_ENGINE}) loading in background...")
 
-    print("[green]\nStarting the loop, press F4 to begin (or type in Twitch chat)")
+    if _MIC_START_KEY:
+        print(f"[green]\nStarting the loop, press {_MIC_START_KEY.upper()} to talk "
+              f"({_MIC_STOP_KEY.upper()} to stop), or type in Twitch chat")
+    else:
+        print("[green]\nStarting the loop (push-to-talk is off: MIC_START_KEY=off) - "
+              "type in Twitch chat or use the wake word")
     print("[cyan]Type !help for available commands\n")
 
     STATUS_FEED.bind(
         ai_engine=ai_engine,
         memory_db=memory_db,
         passive=passive,
-        twitch_connected=twitch_listener is not None,
-        discord_connected=discord_bridge is not None,
-        obs_enabled=bool(obs_overlay is not None and getattr(obs_overlay, "connected", False)),
+        # live state (follows drops/reconnects), not just "was started"
+        twitch_connected=(twitch_listener.is_connected if twitch_listener is not None else False),
+        # live state when the kit can report it (a failed login used to show
+        # as connected for the whole session)
+        discord_connected=(getattr(discord_bridge, "is_connected", None)
+                           or (discord_bridge is not None)),
+        # live: on while OBS is actually connected (it used to show only
+        # whether OBS answered at start-up, for the whole session)
+        obs_enabled=((lambda: bool(getattr(obs_overlay, "connected", False)))
+                     if obs_overlay is not None else False),
         kick_enabled=config.KICK_ENABLED,
         ooc_mode=ooc_mode,
         stream_tool=stream_tool,
@@ -1441,7 +1842,7 @@ def main():
             return False
 
         def reply(msg):
-            print(f"[cyan]{msg}")
+            print(f"[cyan]{_plain(msg)}")
 
         if verb == "topics":
             counts = knowledge_base.list_domains()
@@ -1484,7 +1885,7 @@ def main():
         return True
 
     def _lore_reply(msg, origin, cid):
-        print(f"[cyan]{msg}")
+        print(f"[cyan]{_plain(msg)}")
 
     def maybe_lore_command(cmd_text, username, origin, cid=0):
         """Handles !lore (entity-lore management). Streamer-only; returns True
@@ -1626,8 +2027,16 @@ def main():
             except queue.Empty:
                 return
 
+    def maybe_discord_command(cmd_text, username, origin, cid=0):
+        """!discord join [channel] | leave | status - streamer only.
+        While the bot is in a voice channel, everything it says is played
+        there too (DISCORD_VC_SPEAK). Returns True when consumed."""
+        return _discord_command(cmd_text, username, discord_bridge,
+                                lambda spoken: speak_line(spoken, tts, audio_manager))
+
     def dispatch(cmd, user, origin, cid=0):
-        return (maybe_ears_command(cmd, user, origin, cid)
+        return (maybe_discord_command(cmd, user, origin, cid)
+                or maybe_ears_command(cmd, user, origin, cid)
                 or maybe_voice_command(cmd, user, origin, cid)
                 or maybe_mute_command(cmd, user, origin, cid)
                 or maybe_topic_command(cmd, user, origin, cid)
@@ -1658,15 +2067,25 @@ def main():
             elif isinstance(spoken, str) and spoken:
                 speak_line(spoken, tts, audio_manager)
 
-    while True:
+    loop_errors = _ErrorReporter()
+
+    def run_one_tick():
+        """One pass of the main loop. The `while True` at the end of main()
+        calls this inside try/except, so an unexpected error in one message
+        skips that message instead of ending the bot mid-stream."""
+        nonlocal timer_line_active, last_timer_text
+
         # ---- Dashboard buttons (partly-interactive GUI) ----
         for db_cmd in _drain_dashboard_cmds():
-            print(f"[cyan]Dashboard command: {db_cmd}")
-            if dispatch(db_cmd, OWNER, "dashboard"):
-                continue
-            spoken = special(db_cmd, OWNER)
-            if isinstance(spoken, str) and spoken:
-                speak_line(spoken, tts, audio_manager)
+            try:
+                print(f"[cyan]Dashboard command: {_plain(db_cmd)}")
+                if dispatch(db_cmd, OWNER, "dashboard"):
+                    continue
+                spoken = special(db_cmd, OWNER)
+                if isinstance(spoken, str) and spoken:
+                    speak_line(spoken, tts, audio_manager)
+            except Exception as e:
+                loop_errors.report(f"dashboard command '{db_cmd}'", e)
 
         # ---- Priority 1: Streamer (console + microphone) ----
         drain_self_input(local_queue, "console", "console", "console")
@@ -1770,67 +2189,58 @@ def main():
                 print(f"[magenta]Command response to {username}...")
                 speak_line(spoken, tts, audio_manager)
 
-        # ---- Priority 2c: Kick chat (shared file mailbox with sharing\Kick) ----
-        if config.KICK_ENABLED and kick_mailbox and os.path.exists(kick_mailbox):
-            try:
-                with open(kick_mailbox, "r", encoding="utf-8") as f:
-                    kick_data = json.load(f)
-            except (FileNotFoundError, json.JSONDecodeError, OSError):
-                kick_data = {"inbox": [], "outbox": []}
-
-            kick_inbox = kick_data.get("inbox", [])
-            kick_data["inbox"] = []  # clear before processing to avoid re-reads
-
-            for item in kick_inbox:
-                msg_type = item.get("type", "chat")
-                msg_text = item.get("message", "")
-                # Always "kick:<name>": a bare Kick name could match the
-                # streamer's Twitch login in STREAMER_ALIASES (owner commands)
-                # or a Twitch viewer's memories (!remember/!forget/!memory).
-                username = _kick_user(item.get("username"))
-                msg_id = item.get("id", "")
-                if not msg_text:
-                    continue
-                if is_chat_muted("twitch"):
-                    continue
-                cmd_text = msg_text
-                if dispatch(cmd_text, username, "kick", msg_id):
-                    continue
-                spoken = special(cmd_text, username, msg_id)
-                if spoken is False:
-                    if _is_streamer(username):
-                        print(f"[magenta]{config.STREAMER_NAME} Kick request — responding immediately...")
-                        process_message(
-                            msg_text, source="kick", username=username,
-                            chatter_memory=chatter_memory, knowledge_base=knowledge_base,
-                            conversation=conversation, ai_engine=ai_engine,
-                            tts=tts, audio_manager=audio_manager, stream_tool=stream_tool,
-                            memory_db=memory_db,
-                            obs_overlay=obs_overlay,
-                            lore_manager=lore_manager, ooc_mode=ooc_mode,
-                        )
-                    else:
-                        process_message(
-                            msg_text, source="kick", username=username,
-                            chatter_memory=chatter_memory, knowledge_base=knowledge_base,
-                            conversation=conversation, ai_engine=ai_engine,
-                            tts=tts, audio_manager=audio_manager, stream_tool=stream_tool,
-                            memory_db=memory_db,
-                            obs_overlay=obs_overlay,
-                            lore_manager=lore_manager, ooc_mode=ooc_mode,
-                        )
-                elif isinstance(spoken, str) and spoken:
-                    print(f"[magenta]Command response to {username}...")
-                    speak_line(spoken, tts, audio_manager)
-
-            # Write back the mailbox (inbox cleared; outbox preserved for the Kick bridge).
-            try:
-                tmp = kick_mailbox + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(kick_data, f, indent=2)
-                os.replace(tmp, kick_mailbox)
-            except OSError as e:
-                print(f"[yellow]Could not write Kick mailbox: {e}")
+        # ---- Priority 2c: Kick chat (mailbox folder shared with the Kick bridge) ----
+        # Each message is its own file; take_inbox() claims and removes it, so
+        # nothing is ever written back and nothing the bridge adds can be lost.
+        # Unreadable files go to <mailbox>/bad instead of being retried.
+        if kick_mailbox is not None:
+            for item in kick_mailbox.take_inbox():
+                # One bad message is skipped (and reported); the rest still run.
+                try:
+                    msg_type = item.get("type", "chat")
+                    msg_text = item.get("message", "")
+                    # Always "kick:<name>": a bare Kick name could match the
+                    # streamer's Twitch login in STREAMER_ALIASES (owner commands)
+                    # or a Twitch viewer's memories (!remember/!forget/!memory).
+                    username = _kick_user(item.get("username"))
+                    msg_id = item.get("id", "")
+                    if not msg_text:
+                        continue
+                    if is_chat_muted("twitch"):
+                        continue
+                    cmd_text = msg_text
+                    if dispatch(cmd_text, username, "kick", msg_id):
+                        continue
+                    spoken = special(cmd_text, username, msg_id)
+                    if spoken is False:
+                        if _is_streamer(username):
+                            print(f"[magenta]{config.STREAMER_NAME} Kick request — responding immediately...")
+                            process_message(
+                                msg_text, source="kick", username=username,
+                                kick_mailbox=kick_mailbox, kick_reply_to=msg_id,
+                                chatter_memory=chatter_memory, knowledge_base=knowledge_base,
+                                conversation=conversation, ai_engine=ai_engine,
+                                tts=tts, audio_manager=audio_manager, stream_tool=stream_tool,
+                                memory_db=memory_db,
+                                obs_overlay=obs_overlay,
+                                lore_manager=lore_manager, ooc_mode=ooc_mode,
+                            )
+                        else:
+                            process_message(
+                                msg_text, source="kick", username=username,
+                                kick_mailbox=kick_mailbox, kick_reply_to=msg_id,
+                                chatter_memory=chatter_memory, knowledge_base=knowledge_base,
+                                conversation=conversation, ai_engine=ai_engine,
+                                tts=tts, audio_manager=audio_manager, stream_tool=stream_tool,
+                                memory_db=memory_db,
+                                obs_overlay=obs_overlay,
+                                lore_manager=lore_manager, ooc_mode=ooc_mode,
+                            )
+                    elif isinstance(spoken, str) and spoken:
+                        print(f"[magenta]Command response to {username}...")
+                        speak_line(spoken, tts, audio_manager)
+                except Exception as e:
+                    loop_errors.report("a Kick message", e)
 
         # The local core answers each message as soon as it lands: it has no
         # RPD, so batching only makes the streamer wait. Cloud channels stay
@@ -1882,15 +2292,15 @@ def main():
         elif timer_line_active and not pending_chat:
             clear_chat_timer()
 
-        if keyboard.is_pressed("f4"):
-            while keyboard.is_pressed("f4"):
+        if _MIC_START_KEY and _key_pressed(_MIC_START_KEY):
+            while _key_pressed(_MIC_START_KEY):
                 time.sleep(0.05)
             if not mic_input:
                 print("[red]Microphone input is disabled (no Vosk model).")
-                continue
-            print("[green]User pressed F4 key! Now listening to your microphone:")
+                return
+            print(f"[green]User pressed {_MIC_START_KEY.upper()}! Now listening to your microphone:")
             try:
-                mic_result = mic_input.listen_continuous()
+                mic_result = mic_input.listen_continuous(stop_key=_MIC_STOP_KEY)
             except Exception as e:
                 print(f"[red]Microphone error: {e}")
                 mic_result = ""
@@ -1909,6 +2319,18 @@ def main():
                 print("[red]Did not receive any input from your microphone!")
 
         time.sleep(0.1)
+
+    while True:
+        try:
+            run_one_tick()
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            # An unexpected error in one message (a file locked by OneDrive or
+            # antivirus, a damaged data file, a bug) skips that message. The
+            # rest of the queue is handled on the next pass.
+            if loop_errors.report("the main loop", e) > 1:
+                time.sleep(1.0)   # same error again: don't spin on it
 
 
 if __name__ == "__main__":

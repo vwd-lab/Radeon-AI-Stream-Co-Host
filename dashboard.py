@@ -36,7 +36,9 @@ GREY        = QColor(0x66, 0x77, 0x88)       # Readout Dim Grey
 TEXT        = QColor(0xFF, 0xFF, 0xFF)       # Pure White Text
 
 STATUS_PATH = config.STATUS_FILE
-CMD_PATH = config.DASHBOARD_CMD_FILE
+CMD_DIR = config.DASHBOARD_CMD_DIR
+
+from core.dashboard_queue import put_command
 
 FONT_TITLE = "Impact"      # Fits LCARS tall, condensed typography standard
 FONT_MONO  = "Consolas"
@@ -798,11 +800,10 @@ class Dashboard(QWidget):
 
     # -- Partly interactive: send a command to the bot --------------------
     def _send_command(self, cmd):
+        # One file per click in the queue folder (core/dashboard_queue.py):
+        # a second click while the bot is busy no longer replaces the first.
         try:
-            tmp = CMD_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"cmd": cmd, "ts": int(time.time())}, f)
-            os.replace(tmp, CMD_PATH)
+            put_command(CMD_DIR, cmd)
         except OSError as e:
             print(f"Dashboard: could not send '{cmd}': {e}")
 
@@ -815,13 +816,19 @@ class Dashboard(QWidget):
         d = self._last or {}
         self._send_command("!voice on" if d.get("voice_mute") else "!voice off")
 
+    # The bot's !mute words describe the PLATFORM, not the mute: "!mute
+    # twitch-chat off" turns Twitch chat OFF (messages dropped), "on" turns it
+    # back ON - and the bot says "Twitch chat OFF/ON" to match. These two
+    # buttons used to send the opposite word, so a click never changed anything.
+
     def _toggle_twitch_chat(self):
         m = (self._last or {}).get("chat_mutes") or {}
-        self._send_command("!mute twitch-chat off" if m.get("twitch") else "!mute twitch-chat on")
+        chat_is_off = bool(m.get("twitch"))
+        self._send_command("!mute twitch-chat on" if chat_is_off else "!mute twitch-chat off")
 
     def _toggle_twitch_live(self):
         tracking = (self._last or {}).get("twitch_live_tracking", True)
-        self._send_command("!mute twitch-live on" if tracking else "!mute twitch-live off")
+        self._send_command("!mute twitch-live off" if tracking else "!mute twitch-live on")
 
     def _toggle_kick_chat(self):
         # Kick/Discord/OBS are enabled via .env + restarting start_bot.bat.

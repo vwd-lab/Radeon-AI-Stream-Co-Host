@@ -58,28 +58,39 @@ class AudioManager:
             return None, None
 
     def _play_worker(self):
+        # This thread must never die: play_audio() waits on the queue, so a
+        # dead worker would freeze the whole bot on its next reply. Any error
+        # skips that one clip, and task_done() always runs.
         while True:
             file_path, delete_file = self._play_queue.get()
-            if file_path is None:
-                break
             try:
-                data, samplerate = self._read_audio(file_path)
-                if data is not None:
-                    device = self._resolve_device()
-                    self._busy.set()
-                    sd.play(data, samplerate, device=device)
-                    sd.wait()
+                if file_path is None:
+                    return
+                self._play_one(file_path, delete_file)
+            except Exception as e:
+                msg = str(e).replace("[", r"\[")
+                print(f"[red]Audio playback failed, skipping this clip: {type(e).__name__}: {msg}")
             finally:
-                self._busy.clear()
-                # Re-arm the mic gate for the speaker decay tail, and cover the
-                # gap before the next queued chunk starts playing.
-                self._busy_until = time.monotonic() + self._busy_grace
-                if delete_file and os.path.exists(file_path):
-                    try:
-                        os.remove(file_path)
-                    except PermissionError:
-                        print(f"[yellow]Could not delete {file_path}")
-            self._play_queue.task_done()
+                self._play_queue.task_done()
+
+    def _play_one(self, file_path, delete_file):
+        try:
+            data, samplerate = self._read_audio(file_path)
+            if data is not None:
+                device = self._resolve_device()
+                self._busy.set()
+                sd.play(data, samplerate, device=device)
+                sd.wait()
+        finally:
+            self._busy.clear()
+            # Re-arm the mic gate for the speaker decay tail, and cover the
+            # gap before the next queued chunk starts playing.
+            self._busy_until = time.monotonic() + self._busy_grace
+            if delete_file and os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except OSError:
+                    print(f"[yellow]Could not delete {file_path}")
 
     def enqueue_audio(self, file_path, delete_file=False):
         """Queue audio for playback and return immediately.

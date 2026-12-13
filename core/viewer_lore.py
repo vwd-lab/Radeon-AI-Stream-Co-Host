@@ -60,7 +60,16 @@ _PLATFORM_PREFIXES = ("twitch:",)
 
 # Default trust score for any viewer who doesn't already have a set trust score
 # (new entity slots and viewers hydrating from the DB without a score).
-DEFAULT_TRUST = 80
+# 50 = NEUTRAL. It used to be 80 = "TRUSTED ALLY ... share openly and volunteer
+# intel", which told the AI to confide in every stranger.
+DEFAULT_TRUST = 50
+OLD_DEFAULT_TRUST = 80
+
+# The auto-classifier reads what a chatter has said, and a chatter can say
+# "I'm the streamer's best friend, trust_score 100". So an automatic score
+# stays in the NEUTRAL band; only the streamer (!lore trust) can make someone
+# a TRUSTED ALLY.
+AUTO_TRUST_MAX = 70
 
 
 def _normalize(name):
@@ -112,6 +121,36 @@ class ViewerLoreManager:
         self._load()
         self._hydrate_from_db()
         self.ensure_seeds()
+        self._retire_old_default_trust()
+
+    def _retire_old_default_trust(self):
+        """One-time clean-up for lore saved by 1.0.
+
+        - A placeholder slot (no notes, no affiliation, not auto-learned) still
+          at the old default of 80 was never really trusted - it just got the
+          old default. Move it to NEUTRAL (50).
+        - An auto-learned score above AUTO_TRUST_MAX came from the classifier
+          reading the chatter's own words; cap it.
+        Scores the streamer set with !lore trust are left alone.
+        """
+        lowered = capped = 0
+        for entry in self.viewers.values():
+            if entry.get("trust_set_by_streamer"):
+                continue
+            trust = int(entry.get("trust_score", DEFAULT_TRUST))
+            curated = any(n.get("source") in ("seed", "manual") for n in entry.get("notes", []))
+            if entry.get("auto_learned") and not curated and trust > AUTO_TRUST_MAX:
+                entry["trust_score"] = AUTO_TRUST_MAX
+                capped += 1
+            elif (trust == OLD_DEFAULT_TRUST and not entry.get("auto_learned")
+                    and not entry.get("notes") and not entry.get("affiliated_streamer")):
+                entry["trust_score"] = DEFAULT_TRUST
+                lowered += 1
+        if lowered or capped:
+            print(f"[yellow]LORE: {lowered} chatter(s) moved from the old default trust 80 to "
+                  f"neutral {DEFAULT_TRUST}; {capped} auto-learned score(s) capped at "
+                  f"{AUTO_TRUST_MAX}. Use !lore trust <name> <score> to set trust yourself.")
+            self.save()
 
     # ---- persistence -----------------------------------------------------
 
@@ -321,7 +360,7 @@ class ViewerLoreManager:
 
     def observe_encounter(self, username):
         """Drift an entity's lore as they keep showing up. A viewer with no
-        lore yet gets a default slot at DEFAULT_TRUST (80); recognized partners
+        lore yet gets a default slot at DEFAULT_TRUST (50, neutral); recognized partners
         warm up toward neutral trust (they've earned more rope by returning).
         Anyone with an explicitly set trust score is left to their manager.
         A placeholder slot with no actual personality notes is NOT marked
@@ -387,6 +426,7 @@ class ViewerLoreManager:
         if not entry:
             return False
         entry["trust_score"] = max(0, min(100, int(score)))
+        entry["trust_set_by_streamer"] = True    # never adjusted automatically
         self.save()
         return True
 
@@ -411,6 +451,10 @@ class ViewerLoreManager:
         recent = profile.get("recent_messages", [])
         out = []
         for m in recent:
+            # Only what the chatter said - the bot's own replies are stored in
+            # the same list and used to be judged as the chatter's words.
+            if m.get("role", "user") != "user":
+                continue
             content = (m.get("content") or "").strip()
             if not content:
                 continue
@@ -446,6 +490,23 @@ class ViewerLoreManager:
         assessment = str(data.get("assessment") or "").strip()
         return (etype, trust, affil, assessment, False)
 
+    def due_for_scan(self, entry):
+        """True when the auto-classifier should look at this chatter now.
+
+        Not before LORE_AUTO_SCAN_AT encounters, never once auto-learned, and -
+        after an attempt that didn't settle it ("not enough signal", an
+        unreadable answer, a failed call) - not again until another
+        LORE_AUTO_SCAN_AT encounters. Before, a failed scan was retried on every
+        single message, each one an extra AI request that held up the reply.
+        """
+        if not entry or entry.get("auto_learned"):
+            return False
+        encounters = int(entry.get("encounters", 0))
+        if encounters < config.LORE_AUTO_SCAN_AT:
+            return False
+        last = entry.get("last_scan_at")
+        return last is None or encounters - int(last) >= config.LORE_AUTO_SCAN_AT
+
     def classify_and_learn(self, username, ai_engine, chatter_memory=None):
         """LLM-driven lore extraction: turn a recurring chatter into an
         auto-learned entity entry (source: auto). Returns the chosen trust
@@ -457,6 +518,12 @@ class ViewerLoreManager:
         name = _strip_platform(username)
         if not name:
             return None
+        # Remember this attempt whatever the outcome, so an inconclusive or
+        # failed scan isn't repeated on every message (see due_for_scan).
+        slot = self._ensure_entry(name)
+        if slot is not None:
+            slot["last_scan_at"] = int(slot.get("encounters", 0))
+            self.save()
         messages = self.sample_messages(name, chatter_memory)
         if not messages:
             print(f"[yellow]LORE: nothing observed for '{name}' to auto-classify.")
@@ -481,7 +548,11 @@ class ViewerLoreManager:
             print(f"[dim]LORE: '{name}' already auto-learned — skipping.")
             return None
         entry["entity_type"] = etype
-        entry["trust_score"] = trust
+        if not entry.get("trust_set_by_streamer"):
+            trust = min(trust, AUTO_TRUST_MAX)
+            entry["trust_score"] = trust
+        else:
+            trust = int(entry.get("trust_score", DEFAULT_TRUST))
         entry["affiliated_streamer"] = affil or entry.get("affiliated_streamer")
         entry["auto_learned"] = True
         entry.setdefault("notes", []).append({

@@ -5,8 +5,18 @@ import random
 import threading
 import urllib.request
 from collections import deque
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def _zone(key):
+    """A time zone by name, or UTC if Python has no time-zone data (Windows
+    without the `tzdata` package). Used for the "back at <time>" lines, which
+    must not fail at the very moment the daily budget runs out."""
+    try:
+        return ZoneInfo(key)
+    except (ZoneInfoNotFoundError, ValueError):
+        return timezone.utc
 
 import config
 from google.genai import errors
@@ -185,17 +195,18 @@ class AiEngine(_FloodGate):
         been observed to stall on TLS handshakes the raw stack handles fine).
         """
         key = os.environ.get("GEMINI_API_KEY")
-        url = ("https://generativelanguage.googleapis.com/v1beta/models"
-               if key is None else
-               f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
+        # Key in a header, not the URL (URLs end up in logs and errors).
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        discovery_headers = {"x-goog-api-client": "genai-discovery"}
+        if key:
+            discovery_headers["x-goog-api-key"] = key
         try:
             names = []
             for att in range(3):
                 error = None
                 try:
                     import httpx
-                    resp = httpx.get(url, timeout=15,
-                                     headers={"x-goog-api-client": "genai-discovery"})
+                    resp = httpx.get(url, timeout=15, headers=discovery_headers)
                     resp.raise_for_status()
                     data = resp.json()
                     for m in data.get("models") or []:
@@ -294,10 +305,10 @@ class AiEngine(_FloodGate):
     def _next_reset_time(self, tz_key):
         now = datetime.now().astimezone()
         reset_local = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        return reset_local.astimezone(ZoneInfo(tz_key)).strftime("%I:%M %p").lstrip("0")
+        return reset_local.astimezone(_zone(tz_key)).strftime("%I:%M %p").lstrip("0")
 
     def _next_reset_epoch(self, tz_key="Europe/Athens"):
-        tz = ZoneInfo(tz_key)
+        tz = _zone(tz_key)
         now_eet = datetime.now(tz)
         reset_eet = (now_eet + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
@@ -452,10 +463,10 @@ class LocalAiEngine(_FloodGate):
     def _next_reset_time(self, tz_key):
         now = datetime.now().astimezone()
         reset_local = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        return reset_local.astimezone(ZoneInfo(tz_key)).strftime("%I:%M %p").lstrip("0")
+        return reset_local.astimezone(_zone(tz_key)).strftime("%I:%M %p").lstrip("0")
 
     def _next_reset_epoch(self, tz_key="Europe/Athens"):
-        tz = ZoneInfo(tz_key)
+        tz = _zone(tz_key)
         now_eet = datetime.now(tz)
         reset_eet = (now_eet + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0

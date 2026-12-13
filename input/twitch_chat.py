@@ -1,10 +1,13 @@
+import functools
 import json
 import re
+import ssl
 import threading
 import time
 import urllib.request
 import queue
 from irc import client as irc_client
+from irc import connection as irc_connection
 from rich import print
 
 import config
@@ -67,8 +70,10 @@ class TwitchChatListener(ChatListener):
         return {t.get("key"): t.get("value") for t in tags if t.get("key")}
 
     def _on_connect(self, connection, event):
+        self._welcomed = True
+        self._attempt = 0
         connection.join(f"#{self.channel}")
-        print(f"[green]Connected to Twitch chat: #{self.channel}")
+        print(f"[green]Connected to Twitch chat: #{self.channel} (encrypted)")
 
     def _on_usernotice(self, connection, event):
         tags = self._tag_dict(event)
@@ -132,53 +137,157 @@ class TwitchChatListener(ChatListener):
                 self.message_queue.put(("chat", formatted, username))
                 return
 
+    # Twitch chat over TLS (port 6697), so the OAuth token isn't sent as plain
+    # text; the old port 6667 is unencrypted.
+    IRC_HOST = "irc.chat.twitch.tv"
+    IRC_PORT = 6697
+    # Seconds to wait before each reconnect attempt; the last one repeats.
+    RECONNECT_DELAYS = (2, 5, 10, 30, 60)
+    # Send a PING this often; if nothing at all has come back for STALE_AFTER_S
+    # the connection is dead without having closed (Wi-Fi drop, sleep), so
+    # hang up and reconnect.
+    KEEPALIVE_S = 60
+    STALE_AFTER_S = 150
+
     def start(self):
         self._running = True
+        self._welcomed = False
+        self._auth_failed = False
+        self._attempt = 0
+        self._last_rx = time.monotonic()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         print("[green]Twitch chat listener started in background thread.")
 
-    def _run(self):
-        try:
-            # Fail loudly and specifically here, rather than as an opaque IRC
-            # "Login authentication failed" once the reactor is already running.
-            ok, info = validate_oauth_token(self.oauth_token)
-            if not ok:
-                print(f"[red]Twitch chat NOT starting: {info}")
-                print("[red]  Re-authorize: Twitch -> Settings -> Connections, "
-                      "or re-run the implicit-flow URL for your app.")
-                print("[red]  Log in as the bot account "
-                      f"'{self.bot_name}' and copy the new 31-char token "
-                      "into TWITCH_OAUTH_TOKEN in .env")
-                self._running = False
-                return
-            login = info.get("login", "?")
-            if login and login.lower() != self.bot_name.lower():
-                print(f"[yellow]Twitch token belongs to '{login}' but "
-                      f"TWITCH_BOT_NICK is '{self.bot_name}' - IRC will reject "
-                      f"this. They must match.")
-            else:
-                print(f"[green]Twitch token valid for '{login}' "
-                      f"({', '.join(info.get('scopes') or []) or 'no scopes'})")
+    def is_connected(self):
+        """True only while actually logged in to Twitch chat (for the
+        dashboard and for send())."""
+        server = self.server
+        return bool(getattr(self, "_welcomed", False) and server is not None
+                    and server.is_connected())
 
-            irc_conn = self.reactor.server()
-            self.server = irc_conn
-            token = self.oauth_token.strip()
-            if not token.lower().startswith("oauth:"):
-                token = f"oauth:{token}"
-            irc_conn.connect("irc.chat.twitch.tv", 6667, self.bot_name, password=token)
-            irc_conn.cap("REQ", "twitch.tv/tags", "twitch.tv/commands")
-            irc_conn.add_global_handler("welcome", self._on_connect)
-            irc_conn.add_global_handler("pubmsg", self._on_pubmsg)
-            irc_conn.add_global_handler("usernotice", self._on_usernotice)
-            self.reactor.process_forever()
+    def _run(self):
+        # Fail loudly and specifically here, rather than as an opaque IRC
+        # "Login authentication failed" once the reactor is already running.
+        try:
+            ok, info = validate_oauth_token(self.oauth_token)
         except Exception as e:
-            print(f"[red]Twitch chat connection error: {e}")
+            ok, info = False, f"could not check the token ({type(e).__name__})"
+        if not ok:
+            print(f"[red]Twitch chat NOT starting: {info}")
+            print("[red]  Re-authorize: Twitch -> Settings -> Connections, "
+                  "or re-run the implicit-flow URL for your app.")
+            print("[red]  Log in as the bot account "
+                  f"'{self.bot_name}' and copy the new 31-char token "
+                  "into TWITCH_OAUTH_TOKEN in .env")
+            self._running = False
+            return
+        login = info.get("login", "?")
+        if login and login.lower() != self.bot_name.lower():
+            print(f"[yellow]Twitch token belongs to '{login}' but "
+                  f"TWITCH_BOT_NICK is '{self.bot_name}' - IRC will reject "
+                  f"this. They must match.")
+        else:
+            print(f"[green]Twitch token valid for '{login}' "
+                  f"({', '.join(info.get('scopes') or []) or 'no scopes'})")
+
+        self.server = self.reactor.server()
+        # Handlers are registered once; they stay through every reconnect.
+        self.reactor.add_global_handler("welcome", self._on_connect)
+        self.reactor.add_global_handler("pubmsg", self._on_pubmsg)
+        self.reactor.add_global_handler("usernotice", self._on_usernotice)
+        self.reactor.add_global_handler("disconnect", self._on_disconnect)
+        self.reactor.add_global_handler("reconnect", self._on_twitch_reconnect)
+        self.reactor.add_global_handler("privnotice", self._on_notice)
+        self.reactor.add_global_handler("all_raw_messages", self._on_any_line, -50)
+        self.reactor.scheduler.execute_every(self.KEEPALIVE_S, self._keepalive)
+        self._connect()
+
+        # The reactor keeps running while disconnected, so scheduled
+        # reconnects still fire. One bad message must not end Twitch chat for
+        # the rest of the stream, so errors are reported and the loop goes on.
+        while self._running:
+            try:
+                self.reactor.process_once(0.2)
+            except Exception as e:
+                print(f"[red]Twitch chat error (carrying on): {type(e).__name__}: {e}")
+                if not self.is_connected():
+                    self._schedule_reconnect()
+
+    def _connect(self):
+        """One connection attempt; on failure another one is scheduled."""
+        self._reconnect_pending = False
+        if not self._running or self._auth_failed:
+            return
+        token = self.oauth_token.strip()
+        if not token.lower().startswith("oauth:"):
+            token = f"oauth:{token}"
+        context = ssl.create_default_context()
+        factory = irc_connection.Factory(
+            wrapper=functools.partial(context.wrap_socket, server_hostname=self.IRC_HOST))
+        try:
+            self._welcomed = False
+            self._last_rx = time.monotonic()
+            self.server.connect(self.IRC_HOST, self.IRC_PORT, self.bot_name,
+                                password=token, connect_factory=factory)
+            self.server.cap("REQ", "twitch.tv/tags", "twitch.tv/commands")
+        except Exception as e:
+            print(f"[yellow]Twitch chat: could not connect ({type(e).__name__}: {e}).")
+            self._schedule_reconnect()
+
+    def _schedule_reconnect(self):
+        if not self._running or self._auth_failed or getattr(self, "_reconnect_pending", False):
+            return
+        delay = self.RECONNECT_DELAYS[min(self._attempt, len(self.RECONNECT_DELAYS) - 1)]
+        self._attempt += 1
+        self._reconnect_pending = True
+        print(f"[yellow]Twitch chat: reconnecting in {delay}s (attempt {self._attempt})...")
+        self.reactor.scheduler.execute_after(delay, self._connect)
+
+    def _on_disconnect(self, connection, event):
+        was_in = self._welcomed
+        self._welcomed = False
+        if not self._running or self._auth_failed:
+            return
+        if was_in:
+            print("[yellow]Twitch chat: connection lost.")
+        self._schedule_reconnect()
+
+    def _on_twitch_reconnect(self, connection, event):
+        # Twitch sends RECONNECT before restarting a chat server.
+        print("[yellow]Twitch chat: Twitch asked us to reconnect.")
+        connection.disconnect("Reconnecting")
+
+    def _on_notice(self, connection, event):
+        text = " ".join(event.arguments or []).lower()
+        if "login authentication failed" in text or "improperly formatted auth" in text:
+            self._auth_failed = True
+            print("[red]Twitch chat: Twitch refused the login (token expired or "
+                  "revoked?). Not retrying - get a new TWITCH_OAUTH_TOKEN and "
+                  "restart the bot.")
+
+    def _on_any_line(self, connection, event):
+        self._last_rx = time.monotonic()
+
+    def _keepalive(self):
+        try:
+            if not self.is_connected():
+                return
+            if time.monotonic() - self._last_rx > self.STALE_AFTER_S:
+                print("[yellow]Twitch chat: no response from Twitch - reconnecting.")
+                self.server.disconnect("No response")
+                return
+            self.server.ping("tmi.twitch.tv")
+        except Exception:
+            pass        # a failed ping shows up as a disconnect instead
 
     def stop(self):
         self._running = False
         if self.server:
-            self.server.disconnect()
+            try:
+                self.server.disconnect()
+            except Exception:
+                pass
 
     def send(self, text):
         """Post a reply to the channel. Returns True if it went out.
@@ -195,8 +304,8 @@ class TwitchChatListener(ChatListener):
             return False
         name = (getattr(config, "TWITCH_REPLY_PREFIX", "") or "").strip()
         body = f"{name} - {clean}" if name else clean
-        if not self.server:
-            print("[red]Twitch send skipped: not connected yet")
+        if not self.is_connected():
+            print("[red]Twitch send skipped: not connected to Twitch chat right now")
             return False
         if body == self._last_text and (time.time() - self._last_send) < 30:
             print("[yellow]Twitch send skipped: identical message within 30s")

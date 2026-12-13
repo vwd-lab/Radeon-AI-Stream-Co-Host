@@ -158,12 +158,68 @@ class KnowledgeBase:
             except (json.JSONDecodeError, IOError):
                 print("[yellow]Could not load knowledge base, starting fresh")
 
-        if HAS_SKLEARN and os.path.exists(self.tfidf_file):
-            try:
-                self.vectorizer, self.tfidf_matrix = joblib.load(self.tfidf_file)
-                print("[green]Loaded TF-IDF index")
-            except Exception:
-                print("[yellow]Could not load TF-IDF index, will rebuild")
+        if not HAS_SKLEARN:
+            return
+        loaded = False
+        if os.path.exists(self.tfidf_file):
+            if not self._index_is_ours():
+                # joblib.load runs pickled code, so only load the index this
+                # bot wrote itself (its fingerprint is saved next to it). A
+                # file copied in from elsewhere is rebuilt instead.
+                if not os.path.exists(self._fingerprint_file()):
+                    print("[cyan]TF-IDF index has no fingerprint yet (made before this "
+                          "update) - rebuilding it once from the knowledge base")
+                else:
+                    print("[yellow]TF-IDF index was changed since this bot wrote it - "
+                          "not loading it; rebuilding from the knowledge base")
+            else:
+                try:
+                    self.vectorizer, self.tfidf_matrix = joblib.load(self.tfidf_file)
+                    loaded = True
+                except Exception:
+                    print("[yellow]Could not load TF-IDF index, rebuilding")
+        if loaded and not self._index_matches():
+            print("[yellow]TF-IDF index is out of date with the knowledge base "
+                  f"({self.tfidf_matrix.shape[0]} vs {len(self.data.get('chunks', []))} "
+                  "chunks) - rebuilding")
+            loaded = False
+        if loaded:
+            print("[green]Loaded TF-IDF index")
+        elif self.data.get("chunks"):
+            # No usable index (first run, a crash mid-training, a copied file):
+            # build it now, so knowledge search works from the start instead of
+            # using the plain keyword fallback until someone retrains.
+            print(f"[cyan]Building the TF-IDF search index ({len(self.data['chunks'])} chunks)...")
+            self.rebuild_index()
+
+    def _index_matches(self):
+        """The index has one row per knowledge chunk. If not (the knowledge
+        base changed without a rebuild), searching would return the wrong
+        chunks or crash with an IndexError."""
+        try:
+            return self.tfidf_matrix.shape[0] == len(self.data.get("chunks", []))
+        except Exception:
+            return False
+
+    def _fingerprint_file(self):
+        return self.tfidf_file + ".sha256"
+
+    @staticmethod
+    def _sha256(path):
+        import hashlib
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    def _index_is_ours(self):
+        try:
+            with open(self._fingerprint_file(), "r", encoding="ascii") as f:
+                expected = f.read().strip()
+            return bool(expected) and expected == self._sha256(self.tfidf_file)
+        except OSError:
+            return False
 
     KB_BACKUP_KEEP = 8
     KB_BACKUP_MIN_INTERVAL_S = 3600
@@ -228,9 +284,18 @@ class KnowledgeBase:
             print(f"[yellow]KB backup failed: {e}")
 
     def save_tfidf(self):
+        """Save the index in one step, plus its fingerprint, so load() can tell
+        it's the one this bot wrote."""
         if self.vectorizer is not None and self.tfidf_matrix is not None:
             os.makedirs(os.path.dirname(self.tfidf_file), exist_ok=True)
-            joblib.dump((self.vectorizer, self.tfidf_matrix), self.tfidf_file)
+            tmp = self.tfidf_file + ".tmp"
+            joblib.dump((self.vectorizer, self.tfidf_matrix), tmp)
+            digest = self._sha256(tmp)
+            os.replace(tmp, self.tfidf_file)
+            fp_tmp = self._fingerprint_file() + ".tmp"
+            with open(fp_tmp, "w", encoding="ascii") as f:
+                f.write(digest + "\n")
+            os.replace(fp_tmp, self._fingerprint_file())
 
     def add_video(self, video_id, title, source, url, chunks_text, metadata=None):
         domain = (metadata or {}).get("domain") or self.domain_for_url(url)
@@ -347,6 +412,10 @@ class KnowledgeBase:
             return self._fallback_retrieve(query, top_k, domains)
         if not self.data["chunks"]:
             return []
+        if not self._index_matches():
+            # Knowledge changed in memory without a rebuild (e.g. a staged
+            # page): use the keyword search rather than the wrong chunks.
+            return self._fallback_retrieve(query, top_k, domains)
 
         effective = self.domain_scope if domains is None else (domains if isinstance(domains, list) else [domains])
         allowed = set(effective) if effective else None

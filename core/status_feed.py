@@ -176,6 +176,15 @@ class StatusFeed:
                 reset_epoch = None
 
         # Optional integration status (bound from main()).
+        # Twitch: main() binds the listener's is_connected, so the dashboard
+        # light follows drops and reconnects instead of the start-up state.
+        twitch_connected = live.get("twitch_connected")
+        if callable(twitch_connected):
+            try:
+                twitch_connected = twitch_connected()
+            except Exception:
+                twitch_connected = False
+        twitch_connected = bool(twitch_connected)
         discord_connected = bool(live.get("discord_connected", False))
         obs_enabled = bool(live.get("obs_enabled", False))
         kick_enabled = bool(live.get("kick_enabled", False))
@@ -201,7 +210,7 @@ class StatusFeed:
             "tokens_remaining": tokens_remaining,
             "reset_time": reset_time,
             "reset_epoch": reset_epoch,
-            "twitch_connected": bool(live.get("twitch_connected")),
+            "twitch_connected": twitch_connected,
             "twitch_live": twitch_live,
             "ears_state": ears_state,
             "tts_engine": getattr(config, "TTS_ENGINE", None),

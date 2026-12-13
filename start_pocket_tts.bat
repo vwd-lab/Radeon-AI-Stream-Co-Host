@@ -23,6 +23,32 @@ set "VOICE=%ROOT%data\pocket_voice.safetensors"
 set "PORT=8123"
 set "LANG=english_2026-09"
 
+REM Match the bot's own settings: the port in POCKET_SERVER_URL and
+REM POCKET_LANGUAGE from .env, when they're set. (These used to be ignored, so
+REM changing them in .env left the bot calling a port nobody was serving.)
+set "FROM_ENV="
+set "PURL="
+if exist "%ROOT%.env" (
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%ROOT%.env") do (
+    if /i "%%A"=="POCKET_LANGUAGE" if not "%%~B"=="" (
+      set "LANG=%%~B"
+      set "FROM_ENV=1"
+    )
+    if /i "%%A"=="POCKET_SERVER_URL" set "PURL=%%~B"
+  )
+)
+if defined PURL (
+  set "PCAND="
+  for /f "tokens=3 delims=:/" %%P in ("!PURL!") do set "PCAND=%%P"
+  if defined PCAND (
+    echo !PCAND!| findstr /R "^[0-9][0-9]*$" >nul && (
+      set "PORT=!PCAND!"
+      set "FROM_ENV=1"
+    )
+  )
+)
+if defined FROM_ENV echo [pocket-tts] using .env settings: port %PORT%, language %LANG%
+
 REM ---------------------------------------------------------------------------
 REM Kill switch: `start_pocket_tts.bat stop` shuts the server down.
 REM

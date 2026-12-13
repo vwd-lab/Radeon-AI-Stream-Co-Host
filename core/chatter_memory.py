@@ -20,12 +20,26 @@ class ChatterMemory:
                     self.data = json.load(f)
                 print(f"[green]Loaded chatter memory: {len(self.data.get('chatters', {}))} chatters")
             except (json.JSONDecodeError, IOError):
-                print("[yellow]Could not load chatter memory, starting fresh")
+                # Keep the damaged file instead of overwriting it on the next
+                # save - it may still be recoverable by hand.
+                kept = self.filepath + f".broken-{datetime.now():%Y%m%d-%H%M%S}"
+                try:
+                    os.replace(self.filepath, kept)
+                    print(f"[yellow]Could not load chatter memory, starting fresh "
+                          f"(the damaged file was kept as {os.path.basename(kept)})")
+                except OSError:
+                    print("[yellow]Could not load chatter memory, starting fresh")
 
     def save(self):
+        """Write to a temporary file, then swap it in, so a crash or power cut
+        mid-save leaves the old file whole instead of a half-written one."""
         os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
-        with open(self.filepath, "w", encoding="utf-8") as f:
+        tmp = self.filepath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.filepath)
 
     def get_profile(self, username):
         key = username.lower()

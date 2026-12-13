@@ -5,6 +5,20 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
+def _num(name, default, kind=int):
+    """A number setting from .env. A typo (or a blank value) is reported and
+    the default used, instead of a crash before anything starts."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return kind(default)
+    try:
+        return kind(raw)
+    except ValueError:
+        print(f"Warning: {name}={raw!r} in .env isn't a valid number; using {default}.")
+        return kind(default)
+
+
 # ---------------------------------------------------------------------------
 # Identity
 # ---------------------------------------------------------------------------
@@ -22,6 +36,9 @@ BOT_NAME = os.getenv("BOT_NAME", "Bot Name").strip() or "Bot Name"
 #
 # STREAMER_ALIASES is optional: extra accounts that also get owner commands,
 # such as an alt Twitch login, or a Kick account written as kick:yourkickname.
+# Discord entries are written as discord:<Discord username> - the unique
+# username, not the display name. For your own Discord account, set
+# DISCORD_OWNER_ID instead (further down).
 # It used to default to "streamer", which gave owner commands to any Twitch
 # account called "streamer"; it now defaults to empty.
 STREAMER_NAME = os.getenv("STREAMER_NAME", "Streamer").strip() or "Streamer"
@@ -63,6 +80,12 @@ VOSK_MODEL_PATH = os.getenv(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "models",
                  "vosk-model-small-en-us"))
 MIC_DEVICE = os.getenv("MIC_DEVICE", "")
+# Push-to-talk keys. These work anywhere on the PC - including inside a game -
+# so pick keys your games don't use. Combinations work too, e.g. ctrl+alt+m.
+# MIC_START_KEY=off turns push-to-talk off (the wake word still works).
+# A blank MIC_STOP_KEY means "press the start key again to stop".
+MIC_START_KEY = os.getenv("MIC_START_KEY", "f4").strip().lower()
+MIC_STOP_KEY = os.getenv("MIC_STOP_KEY", "p").strip().lower()
 AUDIO_DEVICE = os.getenv("AUDIO_DEVICE", "")
 WHISPER_MODEL = "base"
 
@@ -73,10 +96,10 @@ WHISPER_MODEL = "base"
 # runs in a separate CPU-torch venv.
 TTS_ENGINE = os.getenv("TTS_ENGINE", "pocket").strip().lower()
 POCKET_SERVER_URL = os.getenv("POCKET_SERVER_URL", "http://localhost:8123")
-POCKET_TIMEOUT_S = float(os.getenv("POCKET_TIMEOUT_S", "60"))
+POCKET_TIMEOUT_S = _num("POCKET_TIMEOUT_S", "60", float)
 # Optional Pocket generation knobs (read by tools/export_pocket_voice.py).
 POCKET_LANGUAGE = os.getenv("POCKET_LANGUAGE", "english_2026-09").strip().lower()
-POCKET_DECODE_STEPS = int(os.getenv("POCKET_DECODE_STEPS", "1"))
+POCKET_DECODE_STEPS = _num("POCKET_DECODE_STEPS", "1")
 
 # ---------------------------------------------------------------------------
 # Streaming tool
@@ -100,13 +123,24 @@ DISCORD_TEXT_CHANNEL_IDS = [
     int(x) for x in os.getenv("DISCORD_TEXT_CHANNEL_IDS", "").replace(" ", "").split(",")
     if x.strip().lstrip("-").isdigit()
 ]
-# Single voice channel ID the bot auto-joins on startup (optional).
-DISCORD_VOICE_CHANNEL_ID = int(os.getenv("DISCORD_VOICE_CHANNEL_ID", "0") or 0)
+# Voice channel ID the bot joins by itself at start (optional; 0 = only when
+# the streamer types !discord join). Right-click the voice channel > Copy
+# Channel ID.
+DISCORD_VOICE_CHANNEL_ID = _num("DISCORD_VOICE_CHANNEL_ID", "0")
 DISCORD_OWNER_NAME = os.getenv("DISCORD_OWNER_NAME", "").strip()
+# Your own Discord user ID (Developer Mode on, right-click yourself > Copy User
+# ID). Messages from that account count as the streamer's, like your own
+# Twitch channel does. Recognised by ID because anyone can change their Discord
+# display name to match yours.
+DISCORD_OWNER_ID = os.getenv("DISCORD_OWNER_ID", "").strip()
 # Listen for the wake word in the Discord voice channel (needs the Vosk model).
 # Same setting name the Discord kit's own .env uses. main.py reads it, so it
 # must exist here or Discord crashes the bot at startup.
 DISCORD_VC_LISTEN = os.getenv("DISCORD_VC_LISTEN", "0") == "1"
+# While the bot is in a Discord voice channel, everything it says is also
+# played there (the stream still hears it as usual). 0 = stay silent in the
+# voice channel (listening only).
+DISCORD_VC_SPEAK = os.getenv("DISCORD_VC_SPEAK", "1") == "1"
 
 # --- Where the integration folders are ---
 # main.py looks next to this folder for "Discord", "OBS Websocket" and "Kick"
@@ -119,23 +153,26 @@ DISCORD_VC_LISTEN = os.getenv("DISCORD_VC_LISTEN", "0") == "1"
 # Enable WebSocket server in OBS: Tools > WebSocket Server Settings.
 OBS_ENABLED = os.getenv("OBS_ENABLED", "0") == "1"
 OBS_HOST = os.getenv("OBS_HOST", "localhost").strip()
-OBS_PORT = int(os.getenv("OBS_PORT", "4455"))
+OBS_PORT = _num("OBS_PORT", "4455")
 OBS_PASSWORD = os.getenv("OBS_PASSWORD", "").strip()
 OBS_SCENE = os.getenv("OBS_SCENE", "Main").strip()
 # Exact, case-sensitive name of the Image source in that scene.
 OBS_SOURCE = os.getenv("OBS_SOURCE", "Bot Name").strip()
 OBS_HIDE_ON_CONNECT = os.getenv("OBS_HIDE_ON_CONNECT", "1") == "1"
-OBS_TIMEOUT_S = float(os.getenv("OBS_TIMEOUT_S", "3.0"))
+OBS_TIMEOUT_S = _num("OBS_TIMEOUT_S", "3.0", float)
 
 # --- Kick ---
 # Kick channel slug (the part after kick.com/).
 KICK_ENABLED = os.getenv("KICK_ENABLED", "0") == "1"
 KICK_CHANNEL = os.getenv("KICK_CHANNEL", "").strip()
-# Shared file mailbox with the Kick bridge (sharing\Kick\messages.json).
-KICK_MAILBOX_PATH = os.getenv(
-    "KICK_MAILBOX_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Kick", "messages.json"),
-)
+# Mailbox folder shared with the Kick bridge: one file per message in
+# <folder>/inbox (chat in) and <folder>/outbox (replies out). Empty = the
+# "mailbox" folder inside the Kick kit, which is the Kick bridge's default too.
+# If you set it, set the same KICK_MAILBOX_DIR in the Kick kit's .env.
+KICK_MAILBOX_DIR = os.getenv("KICK_MAILBOX_DIR", "").strip().strip('"')
+# Old setting (a single messages.json, which lost messages). Only used to find
+# the folder if KICK_MAILBOX_DIR isn't set: <its folder>\mailbox.
+KICK_MAILBOX_PATH = os.getenv("KICK_MAILBOX_PATH", "").strip().strip('"')
 
 # ---------------------------------------------------------------------------
 # Conversation context
@@ -143,9 +180,9 @@ KICK_MAILBOX_PATH = os.getenv(
 # Conversation context ceiling for ConversationManager. Fixed cost is roughly
 # system prompt + KB context + chatter context; keep TOKEN_LIMIT comfortably
 # above it so history is not popped mid-reply.
-TOKEN_LIMIT = int(os.getenv("TOKEN_LIMIT", "5000"))
-DAILY_TOKEN_LIMIT = int(os.getenv("DAILY_TOKEN_LIMIT", "1000000"))
-HARD_STOP_TOKENS = int(os.getenv("HARD_STOP_TOKENS", "5000"))
+TOKEN_LIMIT = _num("TOKEN_LIMIT", "5000")
+DAILY_TOKEN_LIMIT = _num("DAILY_TOKEN_LIMIT", "1000000")
+HARD_STOP_TOKENS = _num("HARD_STOP_TOKENS", "5000")
 
 # ---------------------------------------------------------------------------
 # Gemini (cloud brain)
@@ -156,12 +193,12 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 # Global pacing for Gemini API calls. The API enforces per-minute RPM/TPM limits
 # separate from the daily cap, so every Gemini call is spaced at least
 # GEMINI_MIN_INTERVAL_S apart to avoid tripping the burst bucket.
-GEMINI_MIN_INTERVAL_S = float(os.getenv("GEMINI_MIN_INTERVAL_S", "6"))
-GEMINI_RATE_RETRIES = int(os.getenv("GEMINI_RATE_RETRIES", "3"))
-GEMINI_BACKOFF_BASE_S = float(os.getenv("GEMINI_BACKOFF_BASE_S", "2"))
-GEMINI_MAX_BACKOFF_S = float(os.getenv("GEMINI_MAX_BACKOFF_S", "30"))
+GEMINI_MIN_INTERVAL_S = _num("GEMINI_MIN_INTERVAL_S", "6", float)
+GEMINI_RATE_RETRIES = _num("GEMINI_RATE_RETRIES", "3")
+GEMINI_BACKOFF_BASE_S = _num("GEMINI_BACKOFF_BASE_S", "2", float)
+GEMINI_MAX_BACKOFF_S = _num("GEMINI_MAX_BACKOFF_S", "30", float)
 # Timeout for each Gemini generate_content call. 0 = no timeout.
-GEMINI_REQUEST_TIMEOUT_S = float(os.getenv("GEMINI_REQUEST_TIMEOUT_S", "45"))
+GEMINI_REQUEST_TIMEOUT_S = _num("GEMINI_REQUEST_TIMEOUT_S", "45", float)
 # Hard-coded daily request (RPD) budget per Gemini channel. These mirror the
 # free-tier per-model caps so the bot rotates BEFORE a channel 429s — a rejected
 # request still counts against the quota, so predicting it saves calls. A value
@@ -197,21 +234,21 @@ LOCAL_LLM_ENABLED = os.getenv("LOCAL_LLM_ENABLED", "0") == "1"
 LOCAL_FIRST = os.getenv("LOCAL_FIRST", "0") == "1"
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:4b")
-OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "16384"))
+OLLAMA_NUM_CTX = _num("OLLAMA_NUM_CTX", "16384")
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60m")
 # Reasoning ("thinking") on the local Ollama model. Reasoning can spend seconds
 # and even return an empty answer because the thinking tokens eat the budget.
 # Values: auto | on | off.
 OLLAMA_THINK = os.getenv("OLLAMA_THINK", "auto").strip().lower()
-OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "300"))
+OLLAMA_TIMEOUT = _num("OLLAMA_TIMEOUT", "300")
 
 # ---------------------------------------------------------------------------
 # Chat batching
 # ---------------------------------------------------------------------------
 # Turns of conversation kept in context (each turn = 1 user batch + 1 reply).
-CHAT_HISTORY_TURNS = int(os.getenv("CHAT_HISTORY_TURNS", "12"))
-CHAT_BATCH_SIZE = int(os.getenv("CHAT_BATCH_SIZE", "2"))
-CHAT_FLUSH_SECONDS = int(os.getenv("CHAT_FLUSH_SECONDS", "20"))
+CHAT_HISTORY_TURNS = _num("CHAT_HISTORY_TURNS", "12")
+CHAT_BATCH_SIZE = _num("CHAT_BATCH_SIZE", "2")
+CHAT_FLUSH_SECONDS = _num("CHAT_FLUSH_SECONDS", "20")
 CHAT_REPLY_TIMER = os.getenv("CHAT_REPLY_TIMER", "1") == "1"
 # Cloud channels are quota-limited, so batching spreads those calls across more
 # replies. The local Ollama core costs nothing per request, so it answers each
@@ -227,7 +264,7 @@ WAKE_WORDS = [
     for w in os.getenv("WAKE_WORDS", "bot,hey bot").split(",") if w.strip()
 ]
 VOICE_MUTE = os.getenv("VOICE_MUTE", "0") == "1"
-WAKE_ACTIVE_WINDOW = int(os.getenv("WAKE_ACTIVE_WINDOW", "8"))
+WAKE_ACTIVE_WINDOW = _num("WAKE_ACTIVE_WINDOW", "8")
 WAKE_PARTIAL_ARM = os.getenv("WAKE_PARTIAL_ARM", "0") == "1"
 
 # ---------------------------------------------------------------------------
@@ -237,37 +274,42 @@ DOMAIN_MAP_FILE = os.getenv("DOMAIN_MAP_FILE", os.path.join("data", "domains.jso
 KNOWLEDGE_CHUNK_SIZE = 500
 KNOWLEDGE_CHUNK_OVERLAP = 50
 KNOWLEDGE_TOP_K = 5
-VOD_DOWNLOAD_TIMEOUT = int(os.getenv("VOD_DOWNLOAD_TIMEOUT", "1800"))
+VOD_DOWNLOAD_TIMEOUT = _num("VOD_DOWNLOAD_TIMEOUT", "1800")
 VOD_CHAT_ENABLED = os.getenv("VOD_CHAT_ENABLED", "1").lower() in ("1", "true", "yes")
-VOD_CHAT_MAX_COMMENTS = int(os.getenv("VOD_CHAT_MAX_COMMENTS", "15000"))
+VOD_CHAT_MAX_COMMENTS = _num("VOD_CHAT_MAX_COMMENTS", "15000")
 PROFILE_MINING_ENABLED = os.getenv("PROFILE_MINING_ENABLED", "1").lower() in ("1", "true", "yes")
-PROFILE_MAX_PER_USER = int(os.getenv("PROFILE_MAX_PER_USER", "3"))
-DEEPMINE_MAX_COMMENTS = int(os.getenv("DEEPMINE_MAX_COMMENTS", "15000"))
-DEEPMINE_USERS_PER_BATCH = int(os.getenv("DEEPMINE_USERS_PER_BATCH", "20"))
-DEEPMINE_MIN_MESSAGES = int(os.getenv("DEEPMINE_MIN_MESSAGES", "2"))
+PROFILE_MAX_PER_USER = _num("PROFILE_MAX_PER_USER", "3")
+DEEPMINE_MAX_COMMENTS = _num("DEEPMINE_MAX_COMMENTS", "15000")
+DEEPMINE_USERS_PER_BATCH = _num("DEEPMINE_USERS_PER_BATCH", "20")
+DEEPMINE_MIN_MESSAGES = _num("DEEPMINE_MIN_MESSAGES", "2")
 IGNORED_USERS = {
     u.strip().lower()
     for u in os.getenv("IGNORED_USERS", "").split(",")
     if u.strip()
 }
-WIKI_PAGE_DELAY = int(os.getenv("WIKI_PAGE_DELAY", "30"))
-WIKI_SKIP_DELAY = int(os.getenv("WIKI_SKIP_DELAY", "5"))
-WIKI_MAX_PAGES = int(os.getenv("WIKI_MAX_PAGES", "0"))
-WIKI_TIME_BUDGET = int(os.getenv("WIKI_TIME_BUDGET", "3600"))
-MEMORY_TOP_K = int(os.getenv("MEMORY_TOP_K", "15"))
-MEMORY_GROUP_PER_USER = int(os.getenv("MEMORY_GROUP_PER_USER", "5"))
+WIKI_PAGE_DELAY = _num("WIKI_PAGE_DELAY", "30")
+WIKI_SKIP_DELAY = _num("WIKI_SKIP_DELAY", "5")
+WIKI_MAX_PAGES = _num("WIKI_MAX_PAGES", "0")
+WIKI_TIME_BUDGET = _num("WIKI_TIME_BUDGET", "3600")
+MEMORY_TOP_K = _num("MEMORY_TOP_K", "15")
+MEMORY_GROUP_PER_USER = _num("MEMORY_GROUP_PER_USER", "5")
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 KNOWLEDGE_BASE_FILE = os.path.join(DATA_DIR, "knowledge_base.json")
 TFID_INDEX_FILE = os.path.join(DATA_DIR, "tfidf_index.pkl")
 STATUS_FILE = os.path.join(DATA_DIR, "status.json")
 DASHBOARD_CMD_FILE = os.getenv("DASHBOARD_CMD_FILE", os.path.join(DATA_DIR, "cmd.json"))
+# Dashboard clicks: one file per click in this folder (core/dashboard_queue.py),
+# so no click is lost. Defaults to a "cmd_queue" folder next to the file above;
+# the old single file is still read too.
+DASHBOARD_CMD_DIR = os.getenv(
+    "DASHBOARD_CMD_DIR", os.path.splitext(DASHBOARD_CMD_FILE)[0] + "_queue")
 PID_FILE = os.path.join(DATA_DIR, "bot.pid")
 
 # Retrieval quality: minimum similarity for a chunk to be used as context.
 # This floor trims the weakest tail; it is NOT a correctness guarantee.
 # KB_ABSTENTION_CUE is what stops confabulation.
-KB_RELEVANCE_FLOOR = float(os.getenv("KB_RELEVANCE_FLOOR", "0.20"))
+KB_RELEVANCE_FLOOR = _num("KB_RELEVANCE_FLOOR", "0.20", float)
 # Tell the model the retrieved notes may be irrelevant and to prefer admitting
 # ignorance over inventing detail.
 KB_ABSTENTION_CUE = os.getenv("KB_ABSTENTION_CUE", "1") == "1"
@@ -296,8 +338,8 @@ WIKI_BROWSER_ENABLED = os.getenv("WIKI_BROWSER_ENABLED", "1") == "1"
 WIKI_BROWSER_PROFILE = os.getenv("WIKI_BROWSER_PROFILE",
                                 os.path.join(DATA_DIR, "wiki_browser_profile"))
 WIKI_BROWSER_CHANNEL = os.getenv("WIKI_BROWSER_CHANNEL", "msedge")
-WIKI_BROWSER_WAIT = int(os.getenv("WIKI_BROWSER_WAIT", "90"))
-WIKI_BROWSER_TIMEOUT_MS = int(os.getenv("WIKI_BROWSER_TIMEOUT_MS", "45000"))
+WIKI_BROWSER_WAIT = _num("WIKI_BROWSER_WAIT", "90")
+WIKI_BROWSER_TIMEOUT_MS = _num("WIKI_BROWSER_TIMEOUT_MS", "45000")
 
 # Named !trainwiki category sets. Every run is idempotent: already-trained
 # pages are skipped via the knowledge base, so re-running a set after the wiki
@@ -334,12 +376,12 @@ BOT_FACTS_FILE = os.getenv(
 # encounters before an auto-learn observation line appears.
 LORE_ENABLED = os.getenv("LORE_ENABLED", "1") == "1"
 LORE_FILE = os.getenv("LORE_FILE", os.path.join(DATA_DIR, "viewer_lore.json"))
-LORE_CAP = int(os.getenv("LORE_CAP", "5"))
-LORE_TRUST_STEP = int(os.getenv("LORE_TRUST_STEP", "1"))
-LORE_AUTO_MIN = int(os.getenv("LORE_AUTO_MIN", "2"))
+LORE_CAP = _num("LORE_CAP", "5")
+LORE_TRUST_STEP = _num("LORE_TRUST_STEP", "1")
+LORE_AUTO_MIN = _num("LORE_AUTO_MIN", "2")
 # Encounters before an unknown chatter is auto-classified into an entity profile
 # via a single LLM call. 0 disables the automatic trigger; use !lore scan <name>.
-LORE_AUTO_SCAN_AT = int(os.getenv("LORE_AUTO_SCAN_AT", "5"))
+LORE_AUTO_SCAN_AT = _num("LORE_AUTO_SCAN_AT", "5")
 
 # ---------------------------------------------------------------------------
 # OOC (out-of-character) mode
@@ -349,5 +391,5 @@ LORE_AUTO_SCAN_AT = int(os.getenv("LORE_AUTO_SCAN_AT", "5"))
 # Character automatically after OOC_IDLE_TIMEOUT_S of silence, and any chatter
 # can flip it with "ooc" / "ic" (cooldown-guarded).
 OOC_ENABLED = os.getenv("OOC_ENABLED", "1") == "1"
-OOC_IDLE_TIMEOUT_S = int(os.getenv("OOC_IDLE_TIMEOUT_S", "600"))
-OOC_TOGGLE_COOLDOWN_S = int(os.getenv("OOC_TOGGLE_COOLDOWN_S", "30"))
+OOC_IDLE_TIMEOUT_S = _num("OOC_IDLE_TIMEOUT_S", "600")
+OOC_TOGGLE_COOLDOWN_S = _num("OOC_TOGGLE_COOLDOWN_S", "30")

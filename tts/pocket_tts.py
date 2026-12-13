@@ -1,5 +1,6 @@
 import io
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -22,6 +23,12 @@ class PocketTTS(TextToSpeech):
     this class just calls it.
     """
 
+    # While the server is down, look again at most this often (seconds), with
+    # a short health check, so a server that was still loading at start-up -
+    # or was restarted mid-stream - brings the voice back by itself.
+    RECHECK_EVERY_S = 15
+    RECHECK_TIMEOUT_S = 2
+
     def __init__(self, server_url="", timeout=60):
         self.server_url = (server_url or "http://localhost:8123").rstrip("/")
         self.timeout = timeout
@@ -31,32 +38,56 @@ class PocketTTS(TextToSpeech):
         # model here (it lives in the server), so expose a truthy sentinel
         # while the server is reachable and None when it is not.
         self.model = None
+        self.available = False
+        self._last_check = time.monotonic()
 
         if not self._healthy():
             print(f"[red]Pocket TTS server not reachable at {self.server_url}.")
             print("[yellow]Start it with start_pocket_tts.bat (start_bot.bat "
-                  "does this for you). On this branch Pocket is the only "
-                  "engine, so the bot will start with no voice.")
-            self.available = False
+                  "does this for you). The bot starts with no voice and "
+                  f"checks again every {self.RECHECK_EVERY_S}s, so the voice "
+                  "comes back by itself once the server is ready.")
             return
 
-        self.available = True
-        self.model = self  # truthy sentinel; see note above
+        self._mark_up()
         print(f"[green]Pocket TTS server ready ({self.server_url}, cpu)")
 
-    def _healthy(self):
+    def _healthy(self, timeout=10):
         try:
-            with urllib.request.urlopen(f"{self.server_url}/health", timeout=10) as r:
+            with urllib.request.urlopen(f"{self.server_url}/health", timeout=timeout) as r:
                 return b"healthy" in r.read().lower()
         except Exception:
             return False
 
+    def _mark_up(self):
+        self.available = True
+        self.model = self  # truthy sentinel; see note above
+
+    def _mark_down(self, why):
+        if self.available:
+            print(f"[red]Pocket TTS server stopped answering ({why}). No voice "
+                  f"for now; checking again every {self.RECHECK_EVERY_S}s.")
+        self.available = False
+        self.model = None
+        self._last_check = time.monotonic()
+
+    def _recheck(self):
+        """While down: a quick health check, at most every RECHECK_EVERY_S."""
+        now = time.monotonic()
+        if now - self._last_check < self.RECHECK_EVERY_S:
+            return False
+        self._last_check = now
+        if self._healthy(timeout=self.RECHECK_TIMEOUT_S):
+            self._mark_up()
+            print(f"[green]Pocket TTS server is back ({self.server_url}) - voice on.")
+            return True
+        return False
+
     def synthesize(self, text, output_path):
-        if not getattr(self, "available", False):
-            print("[red]Pocket TTS server unavailable!")
-            return None
         if not text or not text.strip():
             return None
+        if not self.available and not self._recheck():
+            return None     # still down; said so once, not on every line
         try:
             boundary = f"------cohost{uuid.uuid4().hex}".encode()
             body = (b"--" + boundary +
@@ -67,8 +98,18 @@ class PocketTTS(TextToSpeech):
                 headers={"Content-Type":
                          f"multipart/form-data; boundary={boundary.decode()}"})
             t0 = time.perf_counter()
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                data = r.read()
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    data = r.read()
+            except urllib.error.HTTPError as e:
+                # The server answered, just not with audio for this line.
+                print(f"[red]Pocket TTS error: {e}")
+                return None
+            except OSError as e:
+                # Can't reach the server (closed, restarting, or hung): stop
+                # waiting on it for every line until a health check passes.
+                self._mark_down(f"{type(e).__name__}: {e}")
+                return None
             elapsed = time.perf_counter() - t0
 
             # The server streams WAV chunks and never patches the RIFF/data

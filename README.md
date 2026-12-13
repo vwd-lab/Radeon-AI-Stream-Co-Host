@@ -25,7 +25,7 @@ integrations that live in sibling folders and are disabled by default.
 - **Knowledge base** — train on YouTube videos, Twitch VODs, websites, local
   media, and whole MediaWiki sites, then retrieve the relevant chunks per
   question. Domains let you scope retrieval.
-- **Microphone** — wake-word passive listening or push-to-talk on `F4`, using
+- **Microphone** — wake-word passive listening or push-to-talk on `F4` (changeable), using
   Vosk for offline speech recognition.
 - **OOC mode** — any chatter can flip the stream out of character (`ooc` /
   `ic`); it resets automatically after a quiet period.
@@ -45,6 +45,13 @@ integrations that live in sibling folders and are disabled by default.
 ## Quick start
 
 ### 1. Install the Python dependencies
+
+**Easiest:** double-click `install.bat`. It creates `.venv`, installs
+`requirements.txt` into it, and, if the Discord or OBS kit folders are next to
+this one, offers to install their packages too (they run inside the bot).
+The `.bat` launchers use `.venv` automatically.
+
+Or by hand:
 
 ```bat
 python -m venv .venv
@@ -120,6 +127,18 @@ own Kick account with the prefix:
 STREAMER_ALIASES=youralttwitchlogin,kick:yourkickname
 ```
 
+For your own **Discord** account, set your Discord user ID instead (in
+Discord: Settings > Advanced > Developer Mode on, then right-click yourself >
+Copy User ID):
+
+```ini
+DISCORD_OWNER_ID=123456789012345678
+```
+
+Discord display names can be changed to anything, so the bot never goes by
+them. Other Discord accounts are known by their unique Discord username
+(`discord:<username>`), which is also how to list one in `STREAMER_ALIASES`.
+
 Don't put `STREAMER_NAME` or `streamer` in it unless that is a login you own:
 anyone with that login would get owner commands. The bot warns at startup if
 it sees one.
@@ -135,6 +154,17 @@ models\vosk-model-small-en-us\
 
 Set `PASSIVE_LISTEN=0` if you only want push-to-talk, or skip this step
 entirely if you do not need the microphone.
+
+Push-to-talk is `F4` to start and `P` to stop. These keys work anywhere on
+the PC, even inside a game, so if a game uses them, pick others in `.env`
+(combinations work too):
+
+```ini
+MIC_START_KEY=ctrl+alt+m
+MIC_STOP_KEY=ctrl+alt+m
+```
+
+`MIC_START_KEY=off` turns push-to-talk off (the wake word still works).
 
 ### 4. Set up Pocket TTS (voice)
 
@@ -153,8 +183,9 @@ pocket-tts-venv\Scripts\python.exe tools\export_pocket_voice.py
 ```
 
 That writes `data\pocket_voice.safetensors`. The launcher starts the server
-automatically on port 8123. Set `POCKET_VENV` in the environment if your venv
-lives somewhere else.
+automatically on port 8123, or on the port in `POCKET_SERVER_URL` and with
+`POCKET_LANGUAGE` if you set those in `.env`. Set `POCKET_VENV` in the
+environment if your venv lives somewhere else.
 
 ### 5. Run
 
@@ -205,6 +236,9 @@ memory.py                SQLite for facts, streaks, raids
 streaming/               Optional stream-tool hook (Streamlabs stub)
 tools/                   Voice export helper
 data/                    Runtime state, facts, lore, knowledge base
+tests/                   Quick checks (python -m pytest tests)
+install.bat              One-time install into .venv
+.env.example             Every setting with its default
 ```
 
 ## Configuration notes
@@ -214,7 +248,11 @@ data/                    Runtime state, facts, lore, knowledge base
   When the local model is active, `CHAT_IMMEDIATE_ON_LOCAL=1` answers at once.
 - **Token budget.** `DAILY_TOKEN_LIMIT` is the daily spend across channels.
   The bot shuts down when it is exhausted. `TOKEN_LIMIT` is the context window;
-  the two are unrelated.
+  the two are unrelated. Every Gemini reply counts toward the daily total (the
+  console prints `Tokens — ... today: used/limit` after each one).
+- **Conversation memory.** Gemini and the local model both get the last
+  `CHAT_HISTORY_TURNS` turns (default 12) with every message, so the bot can
+  follow a conversation. Each turn sent costs tokens; lower it to save tokens.
 - **Knowledge base.** `data\knowledge_base.json` holds trained chunks and
   `data\tfidf_index.pkl` the search index. Both are generated. Delete them to
   start over.
@@ -238,7 +276,7 @@ via shared files or direct in-process calls. All are **disabled by default**
 | Integration | Sibling folder | How it connects |
 |---|---|---|
 | **Discord** | `sharing\Discord` | `DiscordBridge` gateway → `on_text` callback → Co-Host brain; replies posted back via `send_text()` |
-| **Kick** | `sharing\Kick` | Shared `messages.json` mailbox (`KICK_MAILBOX_PATH`); bridge posts replies to Kick chat |
+| **Kick** | `sharing\Kick` | Shared mailbox folder, one file per message (`<Kick kit>\mailbox`, or `KICK_MAILBOX_DIR`): chat in `inbox`, the bot's replies in `outbox`, which the Kick bridge posts to Kick chat |
 | **OBS WebSocket** | `sharing\OBS Websocket` | `ObsStaticOverlay` toggles a single image source on/off while the bot speaks |
 
 Each sibling folder has its own `setup_*_gui.bat` (interactive setup) and
@@ -261,8 +299,38 @@ If an integration can't be loaded (folder missing, a package not installed),
 the bot prints a yellow "unavailable, continuing without it" line with the
 reason and carries on without it.
 
+**Discord and OBS run inside the bot**, so their packages must be installed in
+the bot's own Python too (Kick runs as its own program). `install.bat` offers
+this when it finds the kit folders; by hand, with the bot's venv active:
+
+```bat
+pip install -r ..\Discord\requirements.txt
+pip install -r "..\OBS Websocket\requirements.txt"
+```
+
+(Use the folder names you have.) The Discord kit's versions are pinned on
+purpose; installing them over newer ones is fine.
+
+**Discord voice.** `!discord join` (streamer only) puts the bot in a Discord
+voice channel; `!discord leave` takes it out. While it's there, everything it
+says is also played in the channel; the stream hears it as usual, and
+`!voice off` silences both. Set `DISCORD_VOICE_CHANNEL_ID` to have it join by
+itself at start, and `DISCORD_VC_SPEAK=0` to keep it quiet in the channel
+(for listening only, with `DISCORD_VC_LISTEN=1`). Playing in voice needs FFmpeg
+on PATH, as the Discord kit's README says.
+
+For the same reason, the **OBS settings go in the bot's own `.env`**
+(`OBS_ENABLED=1`, `OBS_HOST`, `OBS_PORT`, `OBS_PASSWORD`, `OBS_SCENE`,
+`OBS_SOURCE`, ...). The OBS kit's own `.env` and setup are only for trying
+it on its own. If the image source is inside a group in OBS, put the group's
+name in `OBS_SCENE`. If the password contains `#`, quotes or `\`, put it in
+single quotes: `OBS_PASSWORD='abc #1'`. (The bot's `.env` replaces `${...}`
+with other settings, even in quotes, so avoid `${` in the password.)
+
 The LCARS dashboard (`dashboard.bat`) shows live **ONLINE / OFFLINE** pills for
-Kick, Discord, and OBS, reflecting status from the status feed.
+Kick, Discord, and OBS, reflecting status from the status feed. The OBS pill
+follows the real connection; since the bot only talks to OBS when it speaks,
+a closed or reopened OBS shows up there the next time the bot says something.
 
 ## Not included
 
@@ -293,6 +361,7 @@ console for the exact rejection message.
 From Twitch, check that `TWITCH_CHANNEL` is your own channel (without the `#`):
 its owner is the streamer. From the console, microphone and dashboard, owner
 commands always work. From Kick, add `kick:yourkickname` to `STREAMER_ALIASES`.
+From Discord, set `DISCORD_OWNER_ID` to your Discord user ID.
 
 **The bot exits immediately saying no brain is configured.**
 Set `GEMINI_API_KEY`, or set `LOCAL_LLM_ENABLED=1` and make sure Ollama is
@@ -301,7 +370,21 @@ running with the model named in `OLLAMA_MODEL`.
 ## Security
 
 `.env` is git-ignored. Never commit real tokens, API keys, database files, or
-voice samples. The repository ships `.env.example` only.
+voice samples. The repository ships `.env.example` only. `.gitignore` also
+keeps out the files the bot creates while it runs (memory database, chatter
+memory, search index, your voice files) and Python's `__pycache__` folders.
+
+## Tests
+
+A few quick checks of the parts that are easy to break and hard to notice:
+who counts as the streamer (Twitch, Kick, Discord), what the dashboard
+buttons send, safe printing of chat text, and reading `.env`. They need no
+microphone, Twitch login or AI model, and finish in seconds:
+
+```bat
+python -m pip install -r requirements-dev.txt
+python -m pytest tests
+```
 
 ## License
 

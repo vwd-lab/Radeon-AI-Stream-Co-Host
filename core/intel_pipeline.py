@@ -12,6 +12,22 @@ import config
 # in LocalAiEngine, which the show's pipeline bypasses entirely.
 from core.ai_engine import _degenerate_reply, _resolve_think
 
+
+class BrainReply(str):
+    """The reply text, carrying the token counts Gemini reported (.usage).
+
+    It is a normal str everywhere else; the caller reads .usage to add the
+    tokens to today's total (DAILY_TOKEN_LIMIT, HARD_STOP_TOKENS, the
+    dashboard's token meter). Before, those counts were thrown away here, so
+    the daily limit never moved on the main chat path.
+    """
+
+    def __new__(cls, text, usage=None):
+        obj = super().__new__(cls, text)
+        obj.usage = usage
+        return obj
+
+
 # -------------------------------------------------------------
 # 1. UNIFIED BRAIN FUNCTION
 # -------------------------------------------------------------
@@ -51,12 +67,16 @@ async def generate_bot_response(
         full_msg = f"Incoming comms from {username}: {user_prompt}"
         print(f"[yellow]\nAsking Gemini a question (channel: {model_name})...")
         pace()
+        # Prior turns go along, as on the local path below - before, Gemini
+        # only ever saw the current message and couldn't follow a conversation.
         response = gemini_generate(
             model_name,
             full_msg,
             system_prompt=system_prompt if system_prompt else None,
+            history=history,
         )
-        return (response.text or "").strip()
+        return BrainReply((response.text or "").strip(),
+                          usage=getattr(response, "usage_metadata", None))
 
     # 3. ROUTE B: GEMMA (Local via Ollama HTTP, mirroring LocalAiEngine)
     elif provider.lower() == "local":

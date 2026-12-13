@@ -20,14 +20,17 @@ bot's attention, with or without `!ask`.
 
 | Command | Access | What it does |
 | --- | --- | --- |
-| `!clear` | everyone | Clear the rolling conversation history. |
+| `!clear` | owner | Clear the rolling conversation history. |
 | `!ooc` / `!ic` | everyone | Flip the whole stream out of / back into character. Any chatter can also just say `ooc` or `ic`. |
 | `!voice on\|off\|status` | owner | Mute or unmute the voice. Silent mode still replies in chat; it just does not speak. |
 | `!ears on\|off\|restart\|status` | owner | Control the passive microphone listener / wake word. |
-| `!mute twitch-chat on\|off` | owner | Drop incoming Twitch chat without replying. |
-| `!mute twitch-live on\|off` | owner | Stop checking whether the channel is live. |
-| `!mute all on\|off` | owner | Apply the mute switches together. |
+| `!mute twitch-chat off\|on` | owner | `off` turns Twitch chat off: incoming messages are dropped, no replies. `on` turns it back on. (The word is about the chat, not the mute.) |
+| `!mute twitch-live off\|on` | owner | `off` stops checking whether the channel is live; `on` starts again. |
+| `!mute all off\|on` | owner | Both switches together. |
 | `!mute status` | owner | Show the current mute state. |
+| `!discord join [channel]` | owner | Join a Discord voice channel (its name or ID; without one, `DISCORD_VOICE_CHANNEL_ID`, else the first voice channel). While there, everything the bot says is also played in the channel. |
+| `!discord leave` | owner | Leave the Discord voice channel. |
+| `!discord status` | owner | Say whether Discord is connected and whether the bot is in a voice channel. |
 
 ## Brain and channels
 
@@ -82,9 +85,17 @@ edited from chat.
 | `!lore` | owner | List known entities. |
 | `!lore <name>` | owner | Show one entity's profile. |
 | `!lore add <name> <note>` | owner | Add a note. |
-| `!lore remove <name> <index>` | owner | Remove a note. |
+| `!lore trust <name> <0-100>` | owner | Set someone's trust score yourself. The bot never changes a score you set. |
+| `!lore reset <name>` | owner | Forget the automatic read on someone, so it can be redone. |
 | `!lore scan <name>` | owner | Classify a chatter from their recent messages. |
-| `!lore alias <name> <alias>` | owner | Attach another account name to the same entity. |
+
+To remove a note or attach another account name (an alias), edit
+`data/viewer_lore.json` by hand while the bot is stopped.
+
+**Trust:** new chatters start at 50 (neutral). The automatic read
+(`!lore scan`, or the one that runs after a few messages) never goes above 70,
+because it's based on what the chatter says about themselves. Only
+`!lore trust` can make someone a trusted ally (80+).
 
 Roles and per-entity notes are optional; a fresh install starts with none.
 
